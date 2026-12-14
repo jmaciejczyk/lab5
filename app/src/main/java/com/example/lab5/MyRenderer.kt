@@ -1,6 +1,10 @@
 package com.example.lab5
 
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.opengl.GLSurfaceView
+import android.opengl.GLUtils
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -16,6 +20,7 @@ import kotlin.math.sin
 /* Implementation of a renderer - a painter on a canvas */
 
 class MyRenderer(
+    private val context: Context,
     private val onEdgeHit: ((impactIntensity: Float) -> Unit)? = null,
     private val onBallPositionChanged: ((centerXPx: Float, centerYPx: Float, radiusPx: Float) -> Unit)? = null,
 ) : GLSurfaceView.Renderer {
@@ -34,6 +39,12 @@ class MyRenderer(
 
     private val circleVertexCount = CIRCLE_SEGMENTS + 2 // center + perimeter + closing vertex
     private val circleVerticesBuffer: FloatBuffer
+    private val circleTexCoordsBuffer: FloatBuffer
+    private val bgVerticesBuffer: FloatBuffer
+    private val bgTexCoordsBuffer: FloatBuffer
+
+    private var grassTextureId = 0
+    private var ballTextureId = 0
 
     private var surfaceWidth = 0
     private var surfaceHeight = 0
@@ -63,7 +74,27 @@ class MyRenderer(
     private var lastFrameTimeNs = 0L
 
     init {
-        circleVerticesBuffer = createUnitCircleBuffer()
+        val (circleVerts, circleUvs) = createUnitCircleBuffers()
+        circleVerticesBuffer = circleVerts
+        circleTexCoordsBuffer = circleUvs
+
+        // Unit quad [-1..1] scaled to [-halfWidth..halfWidth, -halfHeight..halfHeight] during draw
+        bgVerticesBuffer = createFloatBuffer(
+            floatArrayOf(
+                -1.0f, -1.0f, 0.0f,
+                1.0f, -1.0f, 0.0f,
+                -1.0f, 1.0f, 0.0f,
+                1.0f, 1.0f, 0.0f,
+            ),
+        )
+        bgTexCoordsBuffer = createFloatBuffer(
+            floatArrayOf(
+                0.0f, 1.0f,
+                1.0f, 1.0f,
+                0.0f, 0.0f,
+                1.0f, 0.0f,
+            ),
+        )
     }
 
     fun setTiltInput(tx: Float, ty: Float) {
@@ -71,37 +102,91 @@ class MyRenderer(
         tiltY = ty
     }
 
-    private fun createUnitCircleBuffer(): FloatBuffer {
-        // 3 coordinates (x, y, z) per vertex, 4 bytes per float
-        val buffer = ByteBuffer.allocateDirect(circleVertexCount * 3 * 4)
+    private fun createFloatBuffer(values: FloatArray): FloatBuffer {
+        val buffer = ByteBuffer.allocateDirect(values.size * 4)
         buffer.order(ByteOrder.nativeOrder())
-        val floatBuffer = buffer.asFloatBuffer()
+        return buffer.asFloatBuffer().apply {
+            put(values)
+            position(0)
+        }
+    }
+
+    private fun createUnitCircleBuffers(): Pair<FloatBuffer, FloatBuffer> {
+        val vertBuffer = ByteBuffer.allocateDirect(circleVertexCount * 3 * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+        val uvBuffer = ByteBuffer.allocateDirect(circleVertexCount * 2 * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
 
         // Center of the circle
-        floatBuffer.put(0.0f)
-        floatBuffer.put(0.0f)
-        floatBuffer.put(0.0f)
+        vertBuffer.put(0.0f)
+        vertBuffer.put(0.0f)
+        vertBuffer.put(0.0f)
+        uvBuffer.put(0.5f)
+        uvBuffer.put(0.5f)
 
-        // Perimeter vertices for GL_TRIANGLE_FAN
+        // Perimeter vertices + corresponding UV coordinates for GL_TRIANGLE_FAN
         for (i in 0..CIRCLE_SEGMENTS) {
             val angle = (2.0 * PI * i) / CIRCLE_SEGMENTS
-            floatBuffer.put(cos(angle).toFloat())
-            floatBuffer.put(sin(angle).toFloat())
-            floatBuffer.put(0.0f)
+            val x = cos(angle).toFloat()
+            val y = sin(angle).toFloat()
+            vertBuffer.put(x)
+            vertBuffer.put(y)
+            vertBuffer.put(0.0f)
+            uvBuffer.put(0.5f + (0.5f * x))
+            uvBuffer.put(0.5f - (0.5f * y))
         }
 
-        floatBuffer.position(0)
-        return floatBuffer
+        vertBuffer.position(0)
+        uvBuffer.position(0)
+        return vertBuffer to uvBuffer
+    }
+
+    private fun loadTexture(gl: GL10, drawableResId: Int, potWidth: Int, potHeight: Int): Int {
+        val options = BitmapFactory.Options().apply { inScaled = false }
+        val rawBitmap = BitmapFactory.decodeResource(context.resources, drawableResId, options)
+            ?: return 0
+
+        // Scale to power-of-two dimensions for guaranteed OpenGL ES 1.0 texture compatibility
+        val uploadBitmap = if (rawBitmap.width != potWidth || rawBitmap.height != potHeight) {
+            Bitmap.createScaledBitmap(rawBitmap, potWidth, potHeight, true).also {
+                rawBitmap.recycle()
+            }
+        } else {
+            rawBitmap
+        }
+
+        val textureIds = IntArray(1)
+        gl.glGenTextures(1, textureIds, 0)
+        val textureId = textureIds[0]
+
+        gl.glBindTexture(GL10.GL_TEXTURE_2D, textureId)
+        gl.glTexParameterf(GL10.GL_TEXTURE_2D, GL10.GL_TEXTURE_MIN_FILTER, GL10.GL_LINEAR.toFloat())
+        gl.glTexParameterf(GL10.GL_TEXTURE_2D, GL10.GL_TEXTURE_MAG_FILTER, GL10.GL_LINEAR.toFloat())
+        gl.glTexParameterf(GL10.GL_TEXTURE_2D, GL10.GL_TEXTURE_WRAP_S, GL10.GL_CLAMP_TO_EDGE.toFloat())
+        gl.glTexParameterf(GL10.GL_TEXTURE_2D, GL10.GL_TEXTURE_WRAP_T, GL10.GL_CLAMP_TO_EDGE.toFloat())
+
+        GLUtils.texImage2D(GL10.GL_TEXTURE_2D, 0, uploadBitmap, 0)
+        uploadBitmap.recycle()
+
+        return textureId
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-        // Green background
-        gl?.glClearColor(0.0f, 0.7f, 0.0f, 1.0f)
+        if (gl == null) return
+        gl.glClearColor(0.0f, 0.5f, 0.0f, 1.0f)
+        gl.glEnable(GL10.GL_TEXTURE_2D)
+        gl.glTexEnvf(GL10.GL_TEXTURE_ENV, GL10.GL_TEXTURE_ENV_MODE, GL10.GL_REPLACE.toFloat())
+
+        grassTextureId = loadTexture(gl, R.drawable.tekstura_murawa, 512, 256)
+        ballTextureId = loadTexture(gl, R.drawable.tekstura_pilka, 256, 256)
+
         lastFrameTimeNs = 0L
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
-        if (gl == null || (width <= 0) || (height <= 0)) return
+        if ((gl == null) || (width <= 0) || (height <= 0)) return
 
         surfaceWidth = width
         surfaceHeight = height
@@ -144,19 +229,42 @@ class MyRenderer(
         gl.glClear(GL10.GL_COLOR_BUFFER_BIT or GL10.GL_DEPTH_BUFFER_BIT)
 
         gl.glMatrixMode(GL10.GL_MODELVIEW)
-        gl.glLoadIdentity()
+        gl.glColor4f(1.0f, 1.0f, 1.0f, 1.0f)
 
-        // Position and scale the unit circle to the ball's position and radius
+        gl.glEnable(GL10.GL_TEXTURE_2D)
+        gl.glEnableClientState(GL10.GL_VERTEX_ARRAY)
+        gl.glEnableClientState(GL10.GL_TEXTURE_COORD_ARRAY)
+
+        // Draw grass field background
+        if (grassTextureId != 0) {
+            gl.glLoadIdentity()
+            gl.glScalef(halfWidth, halfHeight, 1.0f)
+            gl.glBindTexture(GL10.GL_TEXTURE_2D, grassTextureId)
+            gl.glVertexPointer(3, GL10.GL_FLOAT, 0, bgVerticesBuffer)
+            gl.glTexCoordPointer(2, GL10.GL_FLOAT, 0, bgTexCoordsBuffer)
+            gl.glDrawArrays(GL10.GL_TRIANGLE_STRIP, 0, 4)
+        }
+
+        // Draw textured ball
+        gl.glLoadIdentity()
         gl.glTranslatef(ballX, ballY, 0.0f)
         gl.glScalef(ballRadius, ballRadius, 1.0f)
+        if (ballTextureId != 0) {
+            gl.glBindTexture(GL10.GL_TEXTURE_2D, ballTextureId)
+            gl.glVertexPointer(3, GL10.GL_FLOAT, 0, circleVerticesBuffer)
+            gl.glTexCoordPointer(2, GL10.GL_FLOAT, 0, circleTexCoordsBuffer)
+            gl.glDrawArrays(GL10.GL_TRIANGLE_FAN, 0, circleVertexCount)
+        } else {
+            gl.glDisable(GL10.GL_TEXTURE_2D)
+            gl.glDisableClientState(GL10.GL_TEXTURE_COORD_ARRAY)
+            gl.glColor4f(0.0f, 0.0f, 1.0f, 1.0f)
+            gl.glVertexPointer(3, GL10.GL_FLOAT, 0, circleVerticesBuffer)
+            gl.glDrawArrays(GL10.GL_TRIANGLE_FAN, 0, circleVertexCount)
+        }
 
-        // Blue ball
-        gl.glColor4f(0.0f, 0.0f, 1.0f, 1.0f)
-
-        gl.glEnableClientState(GL10.GL_VERTEX_ARRAY)
-        gl.glVertexPointer(3, GL10.GL_FLOAT, 0, circleVerticesBuffer)
-        gl.glDrawArrays(GL10.GL_TRIANGLE_FAN, 0, circleVertexCount)
+        gl.glDisableClientState(GL10.GL_TEXTURE_COORD_ARRAY)
         gl.glDisableClientState(GL10.GL_VERTEX_ARRAY)
+        gl.glDisable(GL10.GL_TEXTURE_2D)
     }
 
     private fun notifyBallPosition() {
@@ -220,7 +328,7 @@ class MyRenderer(
         val maxX = max(0.0f, halfWidth - ballRadius)
         val maxY = max(0.0f, halfHeight - ballRadius)
 
-        // Task 2 & 3: Ball stops at screen edges (no bounce) and triggers impact vibration on hit
+        // Task 2 & 3: Ball stops at screen edges (no bounce) and triggers impact feedback on hit
         var impactSpeed = 0.0f
 
         if (ballX >= maxX) {

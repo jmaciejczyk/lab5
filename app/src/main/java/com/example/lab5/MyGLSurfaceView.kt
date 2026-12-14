@@ -6,11 +6,11 @@ import android.opengl.GLSurfaceView
 /* Canvas implementation */
 
 class MyGLSurfaceView @JvmOverloads constructor(
-    context: Context?,
+    context: Context,
     onEdgeHit: ((impactIntensity: Float) -> Unit)? = null,
     onBallPositionChanged: ((centerXPx: Float, centerYPx: Float, radiusPx: Float) -> Unit)? = null,
 ) : GLSurfaceView(context) {
-    private val renderer = MyRenderer(onEdgeHit, onBallPositionChanged)
+    private val renderer = MyRenderer(context.applicationContext, onEdgeHit, onBallPositionChanged)
 
     init {
         // Setting the renderer (painter) in the body of the base constructor
