@@ -13,6 +13,8 @@ class MyGLSurfaceView @JvmOverloads constructor(
     private val renderer = MyRenderer(context.applicationContext, onEdgeHit, onBallPositionChanged)
 
     init {
+        // Ensure full color + 16-bit depth buffer for 3D sphere rendering
+        setEGLConfigChooser(8, 8, 8, 8, 16, 0)
         // Setting the renderer (painter) in the body of the base constructor
         setRenderer(renderer)
     }
