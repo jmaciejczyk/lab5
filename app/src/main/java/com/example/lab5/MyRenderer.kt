@@ -1,73 +1,149 @@
 package com.example.lab5
 
 import android.opengl.GLSurfaceView
-import javax.microedition.khronos.egl.EGLConfig
-import javax.microedition.khronos.opengles.GL10
-import android.opengl.GLU
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.sin
 
 /* Implementation of a renderer - a painter on a canvas */
 
-class MyRenderer : /*Inheritance*/GLSurfaceView.Renderer {
-    private var angle=0f; //angle for rotating the figure on the canvas
-
-    //function called when creating canvas
-    override fun onSurfaceCreated(gl: GL10?, p1: EGLConfig?) {
-
+class MyRenderer : GLSurfaceView.Renderer {
+    companion object {
+        private const val CIRCLE_SEGMENTS = 64
+        private const val BALL_RADIUS_RATIO = 0.10f // 10% of the longer screen edge
+        private const val SPEED_SCREEN_WIDTHS_PER_SEC = 0.40f
+        private const val MAX_DELTA_TIME_SEC = 0.05f
     }
 
-    //function called when changing and creating canvas
-    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
-        /* OpenGL is a non-object-implemented engine, so its features are available
-        in wrappers in the gl
-         */
-        //viewport configuration
-        gl?.glViewport(0, 0, width, height)
-        //loading the identity matrix as the projection matrix
-        gl?.glMatrixMode(GL10.GL_PROJECTION)
-        gl?.glLoadIdentity()
-        //perspective configuration, we use GLU, i.e. OpenGL tools
-        GLU.gluPerspective(gl, 45.0f, width.toFloat() / height.toFloat(), -1.0f, -10.0f)
-        //setting the default color in the RGBA color model
-        gl?.glClearColor(0.0f, 0.0f, 1.0f, 1.0f)
+    private val circleVertexCount = CIRCLE_SEGMENTS + 2 // center + perimeter + closing vertex
+    private val circleVerticesBuffer: FloatBuffer
+
+    private var halfWidth = 1.0f
+    private var halfHeight = 1.0f
+    private var ballRadius = 0.2f
+
+    // Ball starts at screen center (0, 0) moving right (+1)
+    private var ballX = 0.0f
+    private var ballY = 0.0f
+    private var velocityDirection = 1.0f
+    private var speed = 1.0f
+
+    private var lastFrameTimeNs = 0L
+
+    init {
+        circleVerticesBuffer = createUnitCircleBuffer()
     }
 
-    //a function called in a loop responsible for rendering (painting) the canvas
-    override fun onDrawFrame(gl: GL10?) {
-        //triangle vertices in 3D
-        val vertices = floatArrayOf(
-            -1.0f, 0.0f, -1.0f,
-            0.0f, 1.0f, -1.0f,
-            1.0f, 0.0f, -1.0f
-        )
-        //the vertices need to be passed outside the JVM so you need to allocate a buffer
-        //3 - vertices, 3 - dimensions 4 - bytes per float
-        val buffer: ByteBuffer = ByteBuffer.allocateDirect(3 * 3 * 4)
-        //the hardware-native byte arrangement in the machine word
+    private fun createUnitCircleBuffer(): FloatBuffer {
+        // 3 coordinates (x, y, z) per vertex, 4 bytes per float
+        val buffer = ByteBuffer.allocateDirect(circleVertexCount * 3 * 4)
         buffer.order(ByteOrder.nativeOrder())
-        //we want to refer to this buffer as a buffer of floats
-        val verticesBuffer: FloatBuffer = buffer.asFloatBuffer()
-        //we push the vertices to the buffer outside the JVM
-        verticesBuffer.put(vertices)
-        //we set the position in the buffer
-        verticesBuffer.position(0)
-        //color buffer and depth buffer configuration
-        gl?.glClear(GL10.GL_COLOR_BUFFER_BIT or GL10.GL_DEPTH_BUFFER_BIT)
-        //paint and fill color setting
-        gl?.glColor4f(1.0f, 0.0f, 0.0f, 1.0f)
-        //loading the identity matrix into the transformation matrix
-        gl?.glLoadIdentity()
-        //rotation of the figure, i.e. multiplication of the transformation matrix
-        gl?.glRotatef(angle++ /*angle of rotation*/, 0.0f, 0.0f, 1.0f /*axis of rotation*/)
-        //we go to the state of passing the vertices to the OpenGL engine
-        gl?.glEnableClientState(GL10.GL_VERTEX_ARRAY)
-        //we pass information about the vertices to the engine
-        gl?.glVertexPointer(3, GL10.GL_FLOAT, 0, verticesBuffer)
-        //we commission painting a triangle
-        gl?.glDrawArrays(GL10.GL_TRIANGLES, 0 /*beginning*/, 3/*number of vertices*/)
-        //we leave this state
-        gl?.glDisableClientState(GL10.GL_VERTEX_ARRAY)
+        val floatBuffer = buffer.asFloatBuffer()
+
+        // Center of the circle
+        floatBuffer.put(0.0f)
+        floatBuffer.put(0.0f)
+        floatBuffer.put(0.0f)
+
+        // Perimeter vertices for GL_TRIANGLE_FAN
+        for (i in 0..CIRCLE_SEGMENTS) {
+            val angle = (2.0 * PI * i) / CIRCLE_SEGMENTS
+            floatBuffer.put(cos(angle).toFloat())
+            floatBuffer.put(sin(angle).toFloat())
+            floatBuffer.put(0.0f)
+        }
+
+        floatBuffer.position(0)
+        return floatBuffer
+    }
+
+    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        // Green background
+        gl?.glClearColor(0.0f, 0.7f, 0.0f, 1.0f)
+        lastFrameTimeNs = 0L
+    }
+
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        if (gl == null || width <= 0 || height <= 0) return
+
+        gl.glViewport(0, 0, width, height)
+
+        // Use orthographic projection scaled by aspect ratio so 1 unit in X == 1 unit in Y
+        val aspectRatio = width.toFloat() / height.toFloat()
+        halfWidth = aspectRatio
+        halfHeight = 1.0f
+
+        gl.glMatrixMode(GL10.GL_PROJECTION)
+        gl.glLoadIdentity()
+        gl.glOrthof(-halfWidth, halfWidth, -halfHeight, halfHeight, -1.0f, 1.0f)
+
+        gl.glMatrixMode(GL10.GL_MODELVIEW)
+        gl.glLoadIdentity()
+
+        val worldWidth = 2.0f * halfWidth
+        val worldHeight = 2.0f * halfHeight
+        val longerEdge = max(worldWidth, worldHeight)
+
+        // Radius = 10% of the longer edge of the screen
+        ballRadius = BALL_RADIUS_RATIO * longerEdge
+        speed = SPEED_SCREEN_WIDTHS_PER_SEC * worldWidth
+
+        // Keep ball inside bounds if surface size changes
+        val maxX = max(0.0f, halfWidth - ballRadius)
+        ballX = ballX.coerceIn(-maxX, maxX)
+        ballY = 0.0f
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        if (gl == null) return
+
+        updatePhysics()
+
+        gl.glClear(GL10.GL_COLOR_BUFFER_BIT or GL10.GL_DEPTH_BUFFER_BIT)
+
+        gl.glMatrixMode(GL10.GL_MODELVIEW)
+        gl.glLoadIdentity()
+
+        // Position and scale the unit circle to the ball's position and radius
+        gl.glTranslatef(ballX, ballY, 0.0f)
+        gl.glScalef(ballRadius, ballRadius, 1.0f)
+
+        // Blue ball
+        gl.glColor4f(0.0f, 0.0f, 1.0f, 1.0f)
+
+        gl.glEnableClientState(GL10.GL_VERTEX_ARRAY)
+        gl.glVertexPointer(3, GL10.GL_FLOAT, 0, circleVerticesBuffer)
+        gl.glDrawArrays(GL10.GL_TRIANGLE_FAN, 0, circleVertexCount)
+        gl.glDisableClientState(GL10.GL_VERTEX_ARRAY)
+    }
+
+    private fun updatePhysics() {
+        val nowNs = System.nanoTime()
+        if (lastFrameTimeNs == 0L) {
+            lastFrameTimeNs = nowNs
+            return
+        }
+
+        val deltaSec = ((nowNs - lastFrameTimeNs) / 1_000_000_000.0f)
+            .coerceIn(0.0f, MAX_DELTA_TIME_SEC)
+        lastFrameTimeNs = nowNs
+
+        // Uniform rectilinear motion along the horizontal centerline
+        ballX += velocityDirection * speed * deltaSec
+
+        val maxX = max(0.0f, halfWidth - ballRadius)
+        if (ballX >= maxX) {
+            ballX = maxX
+            velocityDirection = -1.0f
+        } else if (ballX <= -maxX) {
+            ballX = -maxX
+            velocityDirection = 1.0f
+        }
     }
 }

@@ -4,21 +4,23 @@ import androidx.appcompat.app.AppCompatActivity
 import android.os.Bundle
 
 class MainActivity : AppCompatActivity() {
-    //var mySensor :MySensor? = null //uncomment for task number 2
+    private lateinit var glSurfaceView: MyGLSurfaceView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        //for task 1
-        //stretching the canvas over the entire activity
-        setContentView(MyGLSurfaceView(applicationContext))
+        // Task 1: stretch the OpenGL canvas over the entire activity
+        glSurfaceView = MyGLSurfaceView(applicationContext)
+        setContentView(glSurfaceView)
+    }
 
-        /* for task 2
-        //for testing restoring the facade defined in xml
-        setContentView(R.layout.activity_main)
-        //new sensor object
-        mySensor=MySensor(this)
-        */
+    override fun onResume() {
+        super.onResume()
+        glSurfaceView.onResume()
+    }
 
+    override fun onPause() {
+        super.onPause()
+        glSurfaceView.onPause()
     }
 }
