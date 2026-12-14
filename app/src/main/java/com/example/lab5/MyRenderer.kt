@@ -7,7 +7,9 @@ import java.nio.FloatBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.sin
 
@@ -17,7 +19,12 @@ class MyRenderer : GLSurfaceView.Renderer {
     companion object {
         private const val CIRCLE_SEGMENTS = 64
         private const val BALL_RADIUS_RATIO = 0.10f // 10% of the longer screen edge
-        private const val SPEED_SCREEN_WIDTHS_PER_SEC = 0.40f
+        private const val TILT_DEADZONE_RAD = 0.09f // ~5 deg neutral zone (handles camera bump when flat)
+        private const val MAX_EFFECTIVE_TILT_RAD = 0.60f // ~34 deg reaches full acceleration
+        private const val MAX_ACCEL_SCREEN_WIDTHS_PER_SEC2 = 1.8f
+        private const val FRICTION = 2.4f // smooth rolling drag; gives consistent terminal speed per tilt angle
+        private const val MAX_SPEED_SCREEN_WIDTHS_PER_SEC = 0.75f
+        private const val STOP_VELOCITY_THRESHOLD = 0.02f
         private const val MAX_DELTA_TIME_SEC = 0.05f
     }
 
@@ -28,16 +35,28 @@ class MyRenderer : GLSurfaceView.Renderer {
     private var halfHeight = 1.0f
     private var ballRadius = 0.2f
 
-    // Ball starts at screen center (0, 0) moving right (+1)
+    // Ball starts stationary at screen center (0, 0)
     private var ballX = 0.0f
     private var ballY = 0.0f
-    private var velocityDirection = 1.0f
-    private var speed = 1.0f
+    private var velocityX = 0.0f
+    private var velocityY = 0.0f
+
+    // Latest integrated gyroscope tilt angles mapped to screen X/Y (written on main thread, read on GL thread)
+    @Volatile
+    private var tiltX = 0.0f
+
+    @Volatile
+    private var tiltY = 0.0f
 
     private var lastFrameTimeNs = 0L
 
     init {
         circleVerticesBuffer = createUnitCircleBuffer()
+    }
+
+    fun setTiltInput(tx: Float, ty: Float) {
+        tiltX = tx
+        tiltY = ty
     }
 
     private fun createUnitCircleBuffer(): FloatBuffer {
@@ -70,7 +89,7 @@ class MyRenderer : GLSurfaceView.Renderer {
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
-        if (gl == null || width <= 0 || height <= 0) return
+        if (gl == null || (width <= 0) || (height <= 0)) return
 
         gl.glViewport(0, 0, width, height)
 
@@ -92,12 +111,12 @@ class MyRenderer : GLSurfaceView.Renderer {
 
         // Radius = 10% of the longer edge of the screen
         ballRadius = BALL_RADIUS_RATIO * longerEdge
-        speed = SPEED_SCREEN_WIDTHS_PER_SEC * worldWidth
 
         // Keep ball inside bounds if surface size changes
         val maxX = max(0.0f, halfWidth - ballRadius)
+        val maxY = max(0.0f, halfHeight - ballRadius)
         ballX = ballX.coerceIn(-maxX, maxX)
-        ballY = 0.0f
+        ballY = ballY.coerceIn(-maxY, maxY)
     }
 
     override fun onDrawFrame(gl: GL10?) {
@@ -123,6 +142,14 @@ class MyRenderer : GLSurfaceView.Renderer {
         gl.glDisableClientState(GL10.GL_VERTEX_ARRAY)
     }
 
+    private fun normalizeTilt(tiltRad: Float): Float {
+        val magnitude = abs(tiltRad)
+        if (magnitude <= TILT_DEADZONE_RAD) return 0.0f
+        val normalized = ((magnitude - TILT_DEADZONE_RAD) / (MAX_EFFECTIVE_TILT_RAD - TILT_DEADZONE_RAD))
+            .coerceIn(0.0f, 1.0f)
+        return if (tiltRad >= 0.0f) normalized else -normalized
+    }
+
     private fun updatePhysics() {
         val nowNs = System.nanoTime()
         if (lastFrameTimeNs == 0L) {
@@ -134,16 +161,53 @@ class MyRenderer : GLSurfaceView.Renderer {
             .coerceIn(0.0f, MAX_DELTA_TIME_SEC)
         lastFrameTimeNs = nowNs
 
-        // Uniform rectilinear motion along the horizontal centerline
-        ballX += velocityDirection * speed * deltaSec
+        val normX = normalizeTilt(tiltX)
+        val normY = normalizeTilt(tiltY)
+
+        val worldWidth = 2.0f * halfWidth
+        val maxAccel = MAX_ACCEL_SCREEN_WIDTHS_PER_SEC2 * worldWidth
+        val maxSpeed = MAX_SPEED_SCREEN_WIDTHS_PER_SEC * worldWidth
+
+        // Acceleration proportional to device tilt (derived from gyroscope integration)
+        velocityX += normX * maxAccel * deltaSec
+        velocityY += normY * maxAccel * deltaSec
+
+        // Smooth rolling drag so speed is predictable and settles cleanly when held flat
+        val damping = exp(-FRICTION * deltaSec)
+        velocityX *= damping
+        velocityY *= damping
+
+        if (normX == 0.0f && abs(velocityX) < STOP_VELOCITY_THRESHOLD) {
+            velocityX = 0.0f
+        }
+        if (normY == 0.0f && abs(velocityY) < STOP_VELOCITY_THRESHOLD) {
+            velocityY = 0.0f
+        }
+
+        velocityX = velocityX.coerceIn(-maxSpeed, maxSpeed)
+        velocityY = velocityY.coerceIn(-maxSpeed, maxSpeed)
+
+        ballX += velocityX * deltaSec
+        ballY += velocityY * deltaSec
 
         val maxX = max(0.0f, halfWidth - ballRadius)
+        val maxY = max(0.0f, halfHeight - ballRadius)
+
+        // Task 2: Ball stops at screen edges (no bounce) and requires reversing direction to move away
         if (ballX >= maxX) {
             ballX = maxX
-            velocityDirection = -1.0f
+            if (velocityX > 0.0f) velocityX = 0.0f
         } else if (ballX <= -maxX) {
             ballX = -maxX
-            velocityDirection = 1.0f
+            if (velocityX < 0.0f) velocityX = 0.0f
+        }
+
+        if (ballY >= maxY) {
+            ballY = maxY
+            if (velocityY > 0.0f) velocityY = 0.0f
+        } else if (ballY <= -maxY) {
+            ballY = -maxY
+            if (velocityY < 0.0f) velocityY = 0.0f
         }
     }
 }

@@ -5,9 +5,15 @@ import android.opengl.GLSurfaceView
 
 /* Canvas implementation */
 
-class MyGLSurfaceView(context: Context?) :GLSurfaceView(context) {
+class MyGLSurfaceView(context: Context?) : GLSurfaceView(context) {
+    private val renderer = MyRenderer()
+
     init {
-        //setting the renderer (painter) in the body of the base constructor
-        setRenderer(MyRenderer())
+        // Setting the renderer (painter) in the body of the base constructor
+        setRenderer(renderer)
+    }
+
+    fun updateTilt(tiltX: Float, tiltY: Float) {
+        renderer.setTiltInput(tiltX, tiltY)
     }
 }
