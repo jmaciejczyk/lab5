@@ -4,11 +4,13 @@ import android.os.Bundle
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 
 class MainActivity : AppCompatActivity() {
     companion object {
@@ -25,12 +27,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var mySoundPlayer: MySoundPlayer
 
     private val hitCount = AtomicInteger(0)
+    private var pitchFullToast: Toast? = null
 
     @Volatile
-    private var latestBallX = 0f
-
-    @Volatile
-    private var latestBallY = 0f
+    private var latestBallCentersPx = FloatArray(0)
 
     @Volatile
     private var latestBallRadius = 0f
@@ -42,7 +42,7 @@ class MainActivity : AppCompatActivity() {
 
     private val updateCounterPositionRunnable = Runnable {
         dodgeUpdateScheduled.set(false)
-        ensureCounterAvoidsBall(latestBallX, latestBallY, latestBallRadius)
+        ensureCounterAvoidsBalls(latestBallCentersPx, latestBallRadius)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -62,12 +62,21 @@ class MainActivity : AppCompatActivity() {
         glSurfaceView = MyGLSurfaceView(
             context = applicationContext,
             onEdgeHit = { impactIntensity -> handleEdgeHit(impactIntensity) },
-            onBallPositionChanged = { centerXPx, centerYPx, radiusPx ->
-                latestBallX = centerXPx
-                latestBallY = centerYPx
+            onBallsPositionsChanged = { centersPx, radiusPx ->
+                latestBallCentersPx = centersPx
                 latestBallRadius = radiusPx
                 if (dodgeUpdateScheduled.compareAndSet(false, true)) {
                     counterLabel.post(updateCounterPositionRunnable)
+                }
+            },
+            onPitchFull = {
+                runOnUiThread {
+                    pitchFullToast?.cancel()
+                    pitchFullToast = Toast.makeText(
+                        this,
+                        R.string.pitch_full_message,
+                        Toast.LENGTH_SHORT,
+                    ).also { it.show() }
                 }
             },
         )
@@ -88,7 +97,7 @@ class MainActivity : AppCompatActivity() {
             counterLabel.y = counterTargetY
             counterPositionInitialized = true
             if (latestBallRadius > 0f) {
-                ensureCounterAvoidsBall(latestBallX, latestBallY, latestBallRadius)
+                ensureCounterAvoidsBalls(latestBallCentersPx, latestBallRadius)
             }
         }
 
@@ -111,14 +120,14 @@ class MainActivity : AppCompatActivity() {
             counterLabel.text = getString(R.string.hit_counter_format, currentHits)
             counterLabel.post {
                 if (latestBallRadius > 0f) {
-                    ensureCounterAvoidsBall(latestBallX, latestBallY, latestBallRadius)
+                    ensureCounterAvoidsBalls(latestBallCentersPx, latestBallRadius)
                 }
             }
         }
     }
 
-    private fun ensureCounterAvoidsBall(ballX: Float, ballY: Float, ballRadius: Float) {
-        if (!counterPositionInitialized) return
+    private fun ensureCounterAvoidsBalls(centersPx: FloatArray, ballRadius: Float) {
+        if (!counterPositionInitialized || centersPx.size < 2) return
 
         val containerW = glContainer.width.toFloat()
         val containerH = glContainer.height.toFloat()
@@ -131,8 +140,8 @@ class MainActivity : AppCompatActivity() {
 
         val maxLeft = max(marginPx, containerW - labelW - marginPx)
         val maxTop = max(marginPx, containerH - labelH - marginPx)
+        val centerLeft = ((containerW - labelW) * 0.5f).coerceIn(marginPx, maxLeft)
 
-        // Clamp current target inside bounds in case label width grew (e.g. 9 -> 10)
         val clampedTargetX = counterTargetX.coerceIn(marginPx, maxLeft)
         val clampedTargetY = counterTargetY.coerceIn(marginPx, maxTop)
         if (clampedTargetX != counterTargetX || clampedTargetY != counterTargetY) {
@@ -142,38 +151,43 @@ class MainActivity : AppCompatActivity() {
             counterLabel.y = clampedTargetY
         }
 
-        // Check if ball overlaps or comes too close to the counter's bounding box
-        if (!isCircleNearRect(
-                cx = ballX,
-                cy = ballY,
-                radius = ballRadius + dodgePaddingPx,
-                left = counterTargetX,
-                top = counterTargetY,
-                right = counterTargetX + labelW,
-                bottom = counterTargetY + labelH,
-            )
-        ) {
+        val currentClearance = minClearanceToBalls(
+            left = counterTargetX,
+            top = counterTargetY,
+            right = counterTargetX + labelW,
+            bottom = counterTargetY + labelH,
+            centersPx = centersPx,
+            ballRadius = ballRadius,
+        )
+        if (currentClearance > dodgePaddingPx) {
             return
         }
 
-        // Pick the corner farthest from the ball so the counter always yields space cleanly
+        // Evaluate 4 corners + top/bottom centers and pick the spot with maximum clearance from all balls
         val candidates = arrayOf(
             marginPx to marginPx,
             maxLeft to marginPx,
             marginPx to maxTop,
             maxLeft to maxTop,
+            centerLeft to marginPx,
+            centerLeft to maxTop,
         )
 
         var bestX = counterTargetX
         var bestY = counterTargetY
-        var bestDistance = -1f
+        var bestClearance = currentClearance
 
         for ((candX, candY) in candidates) {
-            val candCenterX = candX + labelW * 0.5f
-            val candCenterY = candY + labelH * 0.5f
-            val dist = hypot(candCenterX - ballX, candCenterY - ballY)
-            if (dist > bestDistance) {
-                bestDistance = dist
+            val clearance = minClearanceToBalls(
+                left = candX,
+                top = candY,
+                right = candX + labelW,
+                bottom = candY + labelH,
+                centersPx = centersPx,
+                ballRadius = ballRadius,
+            )
+            if (clearance > bestClearance + 4f) {
+                bestClearance = clearance
                 bestX = candX
                 bestY = candY
             }
@@ -190,20 +204,26 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun isCircleNearRect(
-        cx: Float,
-        cy: Float,
-        radius: Float,
+    private fun minClearanceToBalls(
         left: Float,
         top: Float,
         right: Float,
         bottom: Float,
-    ): Boolean {
-        val closestX = cx.coerceIn(left, right)
-        val closestY = cy.coerceIn(top, bottom)
-        val dx = cx - closestX
-        val dy = cy - closestY
-        return (dx * dx) + (dy * dy) <= (radius * radius)
+        centersPx: FloatArray,
+        ballRadius: Float,
+    ): Float {
+        var minClearance = Float.MAX_VALUE
+        var i = 0
+        while (i + 1 < centersPx.size) {
+            val cx = centersPx[i]
+            val cy = centersPx[i + 1]
+            val closestX = cx.coerceIn(left, right)
+            val closestY = cy.coerceIn(top, bottom)
+            val distToRect = hypot(cx - closestX, cy - closestY)
+            minClearance = min(minClearance, distToRect - ballRadius)
+            i += 2
+        }
+        return minClearance
     }
 
     private fun dpToPx(dp: Float): Float {
@@ -226,6 +246,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        pitchFullToast?.cancel()
         mySoundPlayer.release()
     }
 }

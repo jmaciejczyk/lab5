@@ -26,13 +26,15 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlin.random.Random
 
-/* Implementation of a renderer - seamless 3D truncated-icosahedron soccer ball with 4 corner stadium floodlights */
+/* Implementation of a renderer - multi-ball seamless 3D soccer balls with collisions and 4 corner floodlights */
 
 class MyRenderer(
     private val context: Context,
     private val onEdgeHit: ((impactIntensity: Float) -> Unit)? = null,
-    private val onBallPositionChanged: ((centerXPx: Float, centerYPx: Float, radiusPx: Float) -> Unit)? = null,
+    private val onBallsPositionsChanged: ((centersPx: FloatArray, radiusPx: Float) -> Unit)? = null,
+    private val onPitchFull: (() -> Unit)? = null,
 ) : GLSurfaceView.Renderer {
     companion object {
         // Radial subdivision per panel triangle for a perfectly smooth 3D sphere
@@ -54,15 +56,119 @@ class MyRenderer(
         private const val FRICTION = 1.8f // smooth rolling drag; lets rebounds travel visibly after impact
         private const val MAX_SPEED_SCREEN_WIDTHS_PER_SEC = 0.75f
         private const val BOUNCE_RESTITUTION = 0.5f // Newton's 3rd law with 50% energy loss on edge impact
+        private const val BALL_BALL_RESTITUTION = 0.80f // lively ball-to-ball collision bounce
+        private const val BALL_BALL_TANGENTIAL_FRICTION = 0.10f // subtle spin/deflection on glancing ball hits
+        private const val PHYSICS_SUBSTEPS = 3
+        private const val COLLISION_SOLVER_ITERATIONS = 5
         private const val MIN_BOUNCE_SPEED_RATIO = 0.10f // settle cleanly below 10% of maxSpeed to avoid micro-jitter
+        private const val BALL_RESTITUTION_THRESHOLD_RATIO = 0.05f // avoid micro-jitter on resting ball-to-ball stacks
+        private const val TOPPLING_CONTACT_FACTOR = 2.04f // distance (in radii) within which stacked balls topple
+        private const val TURF_CURL_STRENGTH = 0.065f // gentle spatial turf unevenness so balls don't move like twins
         private const val STOP_VELOCITY_THRESHOLD = 0.02f
         private const val EDGE_RELEASE_MARGIN = 0.01f
+        private const val SPAWN_CLEARANCE_FACTOR = 2.04f // minimum center distance (in ball radii) for spawning
         private const val MAX_DELTA_TIME_SEC = 0.05f
 
         // Stadium floodlights mounted in the 4 corners of the pitch
         private const val FLOODLIGHT_CORNER_OFFSET_RATIO = 0.55f
         private const val FLOODLIGHT_HEIGHT_RATIO = 3.2f
         private const val SHADOW_SOFT_EDGE_SCALE = 1.12f
+    }
+
+    private class Ball(
+        var x: Float = 0.0f,
+        var y: Float = 0.0f,
+        val mass: Float = 1.0f,
+        val accelScale: Float = 1.0f,
+        val frictionScale: Float = 1.0f,
+        val edgeRestitution: Float = BOUNCE_RESTITUTION,
+        val toppleBias: Float = 1.0f,
+        val turfPhase: Float = 0.0f,
+    ) {
+        val invMass = 1.0f / mass
+        var vx = 0.0f
+        var vy = 0.0f
+        var prevX = x
+        var prevY = y
+        var frameMaxImpactSpeed = 0.0f
+
+        // True 3D orientation stored as a unit quaternion (x, y, z, w)
+        var qx = 0.0f
+        var qy = 0.0f
+        var qz = 0.0f
+        var qw = 1.0f
+        val rotationMatrix = FloatArray(16)
+
+        // Track edge contact per ball so each edge hit triggers once per collision
+        var touchingLeft = false
+        var touchingRight = false
+        var touchingTop = false
+        var touchingBottom = false
+
+        init {
+            updateRotationMatrix()
+        }
+
+        fun applyRollingRotation3D(dx: Float, dy: Float, radius: Float) {
+            val distance = hypot(dx, dy)
+            if (distance <= 1e-6f || radius <= 0.0f) return
+
+            val axisX = -dy / distance
+            val axisY = dx / distance
+            val halfAngle = (distance / radius) * 0.5f
+            val s = sin(halfAngle)
+            val c = cos(halfAngle)
+
+            val dqx = axisX * s
+            val dqy = axisY * s
+            val dqw = c
+
+            val nx = (dqw * qx) + (dqx * qw) + (dqy * qz)
+            val ny = (dqw * qy) - (dqx * qz) + (dqy * qw)
+            val nz = (dqw * qz) + (dqx * qy) - (dqy * qx)
+            val nw = (dqw * qw) - (dqx * qx) - (dqy * qy)
+
+            val norm = sqrt((nx * nx) + (ny * ny) + (nz * nz) + (nw * nw))
+            if (norm > 1e-6f) {
+                qx = nx / norm
+                qy = ny / norm
+                qz = nz / norm
+                qw = nw / norm
+                updateRotationMatrix()
+            }
+        }
+
+        fun updateRotationMatrix() {
+            val xx = qx * qx
+            val yy = qy * qy
+            val zz = qz * qz
+            val xy = qx * qy
+            val xz = qx * qz
+            val yz = qy * qz
+            val wx = qw * qx
+            val wy = qw * qy
+            val wz = qw * qz
+
+            rotationMatrix[0] = 1.0f - (2.0f * (yy + zz))
+            rotationMatrix[1] = 2.0f * (xy + wz)
+            rotationMatrix[2] = 2.0f * (xz - wy)
+            rotationMatrix[3] = 0.0f
+
+            rotationMatrix[4] = 2.0f * (xy - wz)
+            rotationMatrix[5] = 1.0f - (2.0f * (xx + zz))
+            rotationMatrix[6] = 2.0f * (yz + wx)
+            rotationMatrix[7] = 0.0f
+
+            rotationMatrix[8] = 2.0f * (xz + wy)
+            rotationMatrix[9] = 2.0f * (yz - wx)
+            rotationMatrix[10] = 1.0f - (2.0f * (xx + yy))
+            rotationMatrix[11] = 0.0f
+
+            rotationMatrix[12] = 0.0f
+            rotationMatrix[13] = 0.0f
+            rotationMatrix[14] = 0.0f
+            rotationMatrix[15] = 1.0f
+        }
     }
 
     // Seamless 3D truncated-icosahedron sphere mesh buffers
@@ -105,24 +211,9 @@ class MyRenderer(
     private var halfHeight = 1.0f
     private var ballRadius = 0.2f
 
-    // Ball physics state (starts stationary at screen center)
-    private var ballX = 0.0f
-    private var ballY = 0.0f
-    private var velocityX = 0.0f
-    private var velocityY = 0.0f
-
-    // True 3D orientation stored as a unit quaternion (x, y, z, w) for natural 360-degree rolling
-    private var rotQx = 0.0f
-    private var rotQy = 0.0f
-    private var rotQz = 0.0f
-    private var rotQw = 1.0f
-    private val ballRotationMatrix = FloatArray(16)
-
-    // Track edge contact so impact triggers once per collision rather than continuously while resting
-    private var touchingLeft = false
-    private var touchingRight = false
-    private var touchingTop = false
-    private var touchingBottom = false
+    // Active balls on the pitch (always at least 1, starting at center)
+    private val balls = ArrayList<Ball>().apply { add(Ball(0.0f, 0.0f)) }
+    private var spawnCounter = 0
 
     // Latest integrated gyroscope tilt angles mapped to screen X/Y (written on main thread, read on GL thread)
     @Volatile
@@ -157,13 +248,159 @@ class MyRenderer(
                 1.0f, 0.0f,
             ),
         )
-
-        updateRotationMatrixFromQuaternion()
     }
 
     fun setTiltInput(tx: Float, ty: Float) {
         tiltX = tx
         tiltY = ty
+    }
+
+    /**
+     * Called on the GL thread when the user taps the grass.
+     * Spawns a new ball at the tapped location (or closest nearby free spot) if room exists on the pitch.
+     */
+    fun tryAddBallAtPixel(px: Float, py: Float) {
+        if (surfaceWidth <= 0 || surfaceHeight <= 0 || ballRadius <= 0.0f) return
+
+        val worldX = (((px / surfaceWidth) * 2.0f) - 1.0f) * halfWidth
+        val worldY = (1.0f - ((py / surfaceHeight) * 2.0f)) * halfHeight
+
+        // Ignore taps directly inside an existing ball (must tap grass)
+        for (ball in balls) {
+            if (hypot(worldX - ball.x, worldY - ball.y) < ballRadius) {
+                return
+            }
+        }
+
+        val maxX = max(0.0f, halfWidth - ballRadius)
+        val maxY = max(0.0f, halfHeight - ballRadius)
+        val clampedX = worldX.coerceIn(-maxX, maxX)
+        val clampedY = worldY.coerceIn(-maxY, maxY)
+
+        val minCenterDist = ballRadius * SPAWN_CLEARANCE_FACTOR
+
+        // Hard area-based capacity guard against overcrowding the pitch
+        val pitchArea = (2.0f * halfWidth) * (2.0f * halfHeight)
+        val ballFootprint = (PI.toFloat() * ballRadius * ballRadius) / 0.62f
+        val maxReasonableBalls = max(1, (pitchArea / ballFootprint).toInt())
+        if (balls.size >= maxReasonableBalls) {
+            onPitchFull?.invoke()
+            return
+        }
+
+        // 1. Try exact tapped spot
+        if (isSpotFree(clampedX, clampedY, maxX, maxY, minCenterDist)) {
+            balls.add(createSpawnedBall(clampedX, clampedY))
+            notifyBallsPositions()
+            return
+        }
+
+        // 2. Try nudging slightly around the tapped point (handles tapping close to an edge or another ball)
+        val searchRadii = floatArrayOf(
+            ballRadius * 0.45f,
+            ballRadius * 0.90f,
+            ballRadius * 1.35f,
+            ballRadius * 1.85f,
+            ballRadius * 2.35f,
+        )
+        val angleSteps = 16
+        for (radius in searchRadii) {
+            for (step in 0 until angleSteps) {
+                val angle = (2.0 * PI * step) / angleSteps
+                val candX = (clampedX + (radius * cos(angle).toFloat())).coerceIn(-maxX, maxX)
+                val candY = (clampedY + (radius * sin(angle).toFloat())).coerceIn(-maxY, maxY)
+                if (isSpotFree(candX, candY, maxX, maxY, minCenterDist)) {
+                    balls.add(createSpawnedBall(candX, candY))
+                    notifyBallsPositions()
+                    return
+                }
+            }
+        }
+
+        // 3. Scan the pitch to verify if ANY space remains; if not, inform user safely
+        if (!hasAnyFreeSpaceOnPitch(maxX, maxY, minCenterDist)) {
+            onPitchFull?.invoke()
+        }
+    }
+
+    private fun createSpawnedBall(x: Float, y: Float): Ball {
+        // Subtle per-ball physical individuality so balls roll and bounce organically instead of like twins
+        val mass = 0.88f + (Random.nextFloat() * 0.26f)
+        val accelScale = 0.90f + (Random.nextFloat() * 0.22f)
+        val frictionScale = 0.82f + (Random.nextFloat() * 0.36f)
+        val edgeRestitution = 0.44f + (Random.nextFloat() * 0.14f)
+        val toppleBias = if (spawnCounter++ % 2 == 0) 1.0f else -1.0f
+        val turfPhase = Random.nextFloat() * (2.0f * PI.toFloat())
+
+        val ball = Ball(
+            x = x,
+            y = y,
+            mass = mass,
+            accelScale = accelScale,
+            frictionScale = frictionScale,
+            edgeRestitution = edgeRestitution,
+            toppleBias = toppleBias,
+            turfPhase = turfPhase,
+        )
+
+        // Random initial 3D orientation so spawned balls look visually distinct right away
+        val u1 = Random.nextFloat()
+        val u2 = Random.nextFloat() * (2.0f * PI.toFloat())
+        val u3 = Random.nextFloat() * (2.0f * PI.toFloat())
+        val sqrt1MinusU1 = sqrt(1.0f - u1)
+        val sqrtU1 = sqrt(u1)
+        ball.qx = sqrt1MinusU1 * sin(u2)
+        ball.qy = sqrt1MinusU1 * cos(u2)
+        ball.qz = sqrtU1 * sin(u3)
+        ball.qw = sqrtU1 * cos(u3)
+        ball.updateRotationMatrix()
+        return ball
+    }
+
+    /**
+     * Called on the GL thread on long-press: removes all balls except one.
+     */
+    fun resetToSingleBall() {
+        if (balls.size <= 1) return
+        val kept = balls[0]
+        balls.clear()
+        balls.add(kept)
+        notifyBallsPositions()
+    }
+
+    private fun isSpotFree(
+        x: Float,
+        y: Float,
+        maxX: Float,
+        maxY: Float,
+        minCenterDist: Float,
+    ): Boolean {
+        if (x < -maxX || x > maxX || y < -maxY || y > maxY) return false
+        val minDistSq = minCenterDist * minCenterDist
+        for (ball in balls) {
+            val dx = x - ball.x
+            val dy = y - ball.y
+            if (((dx * dx) + (dy * dy)) < minDistSq) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun hasAnyFreeSpaceOnPitch(maxX: Float, maxY: Float, minCenterDist: Float): Boolean {
+        val step = max(0.05f, ballRadius * 0.35f)
+        var y = -maxY
+        while (y <= maxY) {
+            var x = -maxX
+            while (x <= maxX) {
+                if (isSpotFree(x, y, maxX, maxY, minCenterDist)) {
+                    return true
+                }
+                x += step
+            }
+            y += step
+        }
+        return false
     }
 
     private class Vec3(val x: Float, val y: Float, val z: Float) {
@@ -224,7 +461,6 @@ class MyRenderer(
             Vec3(-phi, 0f, 1f).normalized(),
         )
 
-        // Edge length on a unit-circumradius icosahedron is ~1.0515; use 1.2f threshold to discover all 30 edges
         val edgeThreshold = 1.2f
         val neighbors = Array(12) { ArrayList<Int>(5) }
         for (i in 0 until 12) {
@@ -235,7 +471,6 @@ class MyRenderer(
             }
         }
 
-        // Collect all 20 unique icosahedron faces with outward CCW winding
         val icoFaces = ArrayList<IntArray>(20)
         for (i in 0 until 12) {
             for (j in i + 1 until 12) {
@@ -291,7 +526,6 @@ class MyRenderer(
                 val u1 = cornerU[next]
                 val v1 = cornerV[next]
 
-                // Build a triangular grid of (n + 1) rows from panel center to outer edge (c0 -> c1)
                 val rowStarts = IntArray(n + 1)
                 for (row in 0..n) {
                     rowStarts[row] = vertsList.size / 3
@@ -339,11 +573,10 @@ class MyRenderer(
             }
         }
 
-        // 12 black pentagons centered on the 12 icosahedron vertices
+        // 12 black pentagons
         for (i in 0 until 12) {
             val center = icoVertices[i]
             val nbrs = neighbors[i]
-            // Build local tangent frame around center to sort its 5 neighbors CCW
             val ref = if (abs(center.y) < 0.9f) Vec3(0f, 1f, 0f) else Vec3(1f, 0f, 0f)
             val tangentX = ref.cross(center).normalized()
             val tangentY = center.cross(tangentX).normalized()
@@ -367,7 +600,7 @@ class MyRenderer(
             )
         }
 
-        // 20 white hexagons centered on the 20 icosahedron faces
+        // 20 white hexagons
         for (face in icoFaces) {
             val a = icoVertices[face[0]]
             val b = icoVertices[face[1]]
@@ -398,7 +631,6 @@ class MyRenderer(
         val indicesArray = ShortArray(idxList.size) { idxList[it] }
 
         val verticesBuffer = createFloatBuffer(vertsArray)
-        // On a unit sphere centered at the origin, vertex positions are also exact outward unit normals
         val normalsBuffer = createFloatBuffer(vertsArray)
         val texCoordsBuffer = createFloatBuffer(uvsArray)
         val indicesBuffer = ByteBuffer.allocateDirect(indicesArray.size * 2)
@@ -506,7 +738,6 @@ class MyRenderer(
         gl.glShadeModel(GL10.GL_SMOOTH)
         gl.glHint(GL10.GL_PERSPECTIVE_CORRECTION_HINT, GL10.GL_NICEST)
 
-        // Configure global ambient and 4 corner stadium floodlights
         gl.glLightModelfv(GL10.GL_LIGHT_MODEL_AMBIENT, globalAmbient, 0)
         for (lightId in lightIds) {
             gl.glEnable(lightId)
@@ -534,7 +765,6 @@ class MyRenderer(
 
         gl.glViewport(0, 0, width, height)
 
-        // Use orthographic projection scaled by aspect ratio with ample Z depth for the 3D sphere
         val aspectRatio = width.toFloat() / height.toFloat()
         halfWidth = aspectRatio
         halfHeight = 1.0f
@@ -553,26 +783,27 @@ class MyRenderer(
         // Radius = 10% of the longer edge of the screen
         ballRadius = BALL_RADIUS_RATIO * longerEdge
 
-        // Keep ball inside bounds if surface size changes
         val maxX = max(0.0f, halfWidth - ballRadius)
         val maxY = max(0.0f, halfHeight - ballRadius)
-        ballX = ballX.coerceIn(-maxX, maxX)
-        ballY = ballY.coerceIn(-maxY, maxY)
-        notifyBallPosition()
+        for (ball in balls) {
+            ball.x = ball.x.coerceIn(-maxX, maxX)
+            ball.y = ball.y.coerceIn(-maxY, maxY)
+        }
+        notifyBallsPositions()
     }
 
     override fun onDrawFrame(gl: GL10?) {
         if (gl == null) return
 
         updatePhysics()
-        notifyBallPosition()
+        notifyBallsPositions()
 
         gl.glClear(GL10.GL_COLOR_BUFFER_BIT or GL10.GL_DEPTH_BUFFER_BIT)
         gl.glMatrixMode(GL10.GL_MODELVIEW)
 
         drawGrassBackground(gl)
         drawFloodlightShadowsAndCornerGlows(gl)
-        drawBall3D(gl)
+        drawBalls3D(gl)
     }
 
     private fun updateFloodlightPositions() {
@@ -638,58 +869,55 @@ class MyRenderer(
         val lightHeight = FLOODLIGHT_HEIGHT_RATIO * ballRadius
         val deltaZ = max(ballRadius * 0.5f, lightHeight - ballRadius)
 
-        // Compute relative floodlight weights (smooth 1/d^1.6 falloff so center shows a crisp 4-shadow
-        // stadium cross while moving toward a corner lets that corner's shadow dominate cleanly)
-        var totalWeight = 0.0f
-        for (i in 0..3) {
-            val dx = ballX - floodlightX[i]
-            val dy = ballY - floodlightY[i]
-            val dist3D = sqrt((dx * dx) + (dy * dy) + (deltaZ * deltaZ))
-            val weight = 1.0f / max(0.25f, dist3D.toDouble().pow(1.6).toFloat())
-            floodlightWeight[i] = weight
-            totalWeight += weight
-        }
-
         gl.glBindTexture(GL10.GL_TEXTURE_2D, shadowDiscTextureId)
 
-        for (i in 0..3) {
-            val relativeWeight = floodlightWeight[i] / max(1e-5f, totalWeight)
-            val shadowAlpha = (relativeWeight * 0.78f).coerceIn(0.0f, 0.50f)
-            if (shadowAlpha < 0.06f) continue
+        for (ball in balls) {
+            var totalWeight = 0.0f
+            for (i in 0..3) {
+                val dx = ball.x - floodlightX[i]
+                val dy = ball.y - floodlightY[i]
+                val dist3D = sqrt((dx * dx) + (dy * dy) + (deltaZ * deltaZ))
+                val weight = 1.0f / max(0.25f, dist3D.toDouble().pow(1.6).toFloat())
+                floodlightWeight[i] = weight
+                totalWeight += weight
+            }
 
-            val dx = ballX - floodlightX[i]
-            val dy = ballY - floodlightY[i]
-            val horizDist = hypot(dx, dy)
-            val ux = if (horizDist > 1e-4f) dx / horizDist else 1.0f
-            val uy = if (horizDist > 1e-4f) dy / horizDist else 0.0f
+            for (i in 0..3) {
+                val relativeWeight = floodlightWeight[i] / max(1e-5f, totalWeight)
+                val shadowAlpha = (relativeWeight * 0.78f).coerceIn(0.0f, 0.50f)
+                if (shadowAlpha < 0.06f) continue
 
-            // Grounded elliptical shadow: tight width matching the ball, anchored under the ball,
-            // stretching cleanly AWAY from floodlight i according to relative proximity and elevation
-            val semiMinor = ballRadius * (0.86f + (0.08f * relativeWeight))
-            val elevationFactor = (horizDist / lightHeight).coerceIn(0.35f, 1.35f)
-            val semiMajor = ballRadius * (0.98f + (0.45f * elevationFactor) + (0.75f * relativeWeight))
-                .coerceIn(1.08f, 2.05f)
+                val dx = ball.x - floodlightX[i]
+                val dy = ball.y - floodlightY[i]
+                val horizDist = hypot(dx, dy)
+                val ux = if (horizDist > 1e-4f) dx / horizDist else 1.0f
+                val uy = if (horizDist > 1e-4f) dy / horizDist else 0.0f
 
-            // Keep near edge anchored right under the ball's contact point (distance ~0.82 * R behind center)
-            val offsetFromBall = max(0.0f, semiMajor - (ballRadius * 0.82f))
-            val shadowX = ballX + (ux * offsetFromBall)
-            val shadowY = ballY + (uy * offsetFromBall)
-            val shadowAngleDeg = Math.toDegrees(atan2(uy.toDouble(), ux.toDouble())).toFloat()
+                val semiMinor = ballRadius * (0.86f + (0.08f * relativeWeight))
+                val elevationFactor = (horizDist / lightHeight).coerceIn(0.35f, 1.35f)
+                val semiMajor = ballRadius * (0.98f + (0.45f * elevationFactor) + (0.75f * relativeWeight))
+                    .coerceIn(1.08f, 2.05f)
 
-            gl.glColor4f(0.0f, 0.0f, 0.0f, shadowAlpha)
+                val offsetFromBall = max(0.0f, semiMajor - (ballRadius * 0.82f))
+                val shadowX = ball.x + (ux * offsetFromBall)
+                val shadowY = ball.y + (uy * offsetFromBall)
+                val shadowAngleDeg = Math.toDegrees(atan2(uy.toDouble(), ux.toDouble())).toFloat()
+
+                gl.glColor4f(0.0f, 0.0f, 0.0f, shadowAlpha)
+                gl.glLoadIdentity()
+                gl.glTranslatef(shadowX, shadowY, 0.0f)
+                gl.glRotatef(shadowAngleDeg, 0.0f, 0.0f, 1.0f)
+                gl.glScalef(semiMajor * SHADOW_SOFT_EDGE_SCALE, semiMinor * SHADOW_SOFT_EDGE_SCALE, 1.0f)
+                gl.glDrawArrays(GL10.GL_TRIANGLE_STRIP, 0, 4)
+            }
+
+            // Tight ambient-occlusion contact shadow directly under each 3D ball
+            gl.glColor4f(0.0f, 0.0f, 0.0f, 0.36f)
             gl.glLoadIdentity()
-            gl.glTranslatef(shadowX, shadowY, 0.0f)
-            gl.glRotatef(shadowAngleDeg, 0.0f, 0.0f, 1.0f)
-            gl.glScalef(semiMajor * SHADOW_SOFT_EDGE_SCALE, semiMinor * SHADOW_SOFT_EDGE_SCALE, 1.0f)
+            gl.glTranslatef(ball.x, ball.y, 0.0f)
+            gl.glScalef(ballRadius * 0.88f, ballRadius * 0.88f, 1.0f)
             gl.glDrawArrays(GL10.GL_TRIANGLE_STRIP, 0, 4)
         }
-
-        // Tight ambient-occlusion contact shadow directly under the 3D ball
-        gl.glColor4f(0.0f, 0.0f, 0.0f, 0.36f)
-        gl.glLoadIdentity()
-        gl.glTranslatef(ballX, ballY, 0.0f)
-        gl.glScalef(ballRadius * 0.88f, ballRadius * 0.88f, 1.0f)
-        gl.glDrawArrays(GL10.GL_TRIANGLE_STRIP, 0, 4)
 
         // Subtle warm floodlight glows at the 4 pitch corners
         if (floodlightGlowTextureId != 0) {
@@ -712,7 +940,7 @@ class MyRenderer(
         gl.glDisable(GL10.GL_BLEND)
     }
 
-    private fun drawBall3D(gl: GL10) {
+    private fun drawBalls3D(gl: GL10) {
         updateFloodlightPositions()
 
         gl.glEnable(GL10.GL_DEPTH_TEST)
@@ -722,14 +950,13 @@ class MyRenderer(
         gl.glEnable(GL10.GL_LIGHTING)
         gl.glEnable(GL10.GL_NORMALIZE)
 
-        // Position the 4 stadium point lights in world space matching the shadow casters
         val lightHeight = FLOODLIGHT_HEIGHT_RATIO * ballRadius
         gl.glLoadIdentity()
         for (i in 0..3) {
             lightPosBuffer[0] = floodlightX[i]
             lightPosBuffer[1] = floodlightY[i]
             lightPosBuffer[2] = lightHeight
-            lightPosBuffer[3] = 1.0f // positional point light
+            lightPosBuffer[3] = 1.0f
             gl.glLightfv(lightIds[i], GL10.GL_POSITION, lightPosBuffer, 0)
         }
 
@@ -737,12 +964,6 @@ class MyRenderer(
         gl.glMaterialfv(GL10.GL_FRONT_AND_BACK, GL10.GL_DIFFUSE, ballMatDiffuse, 0)
         gl.glMaterialfv(GL10.GL_FRONT_AND_BACK, GL10.GL_SPECULAR, ballMatSpecular, 0)
         gl.glMaterialf(GL10.GL_FRONT_AND_BACK, GL10.GL_SHININESS, 28.0f)
-
-        // Place sphere resting on the pitch (z = ballRadius) with true 3D rolling rotation
-        gl.glLoadIdentity()
-        gl.glTranslatef(ballX, ballY, ballRadius)
-        gl.glMultMatrixf(ballRotationMatrix, 0)
-        gl.glScalef(ballRadius, ballRadius, ballRadius)
 
         gl.glEnableClientState(GL10.GL_VERTEX_ARRAY)
         gl.glEnableClientState(GL10.GL_NORMAL_ARRAY)
@@ -757,7 +978,13 @@ class MyRenderer(
             gl.glTexCoordPointer(2, GL10.GL_FLOAT, 0, sphereTexCoordsBuffer)
         }
 
-        gl.glDrawElements(GL10.GL_TRIANGLES, sphereIndexCount, GL10.GL_UNSIGNED_SHORT, sphereIndicesBuffer)
+        for (ball in balls) {
+            gl.glLoadIdentity()
+            gl.glTranslatef(ball.x, ball.y, ballRadius)
+            gl.glMultMatrixf(ball.rotationMatrix, 0)
+            gl.glScalef(ballRadius, ballRadius, ballRadius)
+            gl.glDrawElements(GL10.GL_TRIANGLES, sphereIndexCount, GL10.GL_UNSIGNED_SHORT, sphereIndicesBuffer)
+        }
 
         if (ballTextureId != 0) {
             gl.glDisableClientState(GL10.GL_TEXTURE_COORD_ARRAY)
@@ -771,78 +998,20 @@ class MyRenderer(
         gl.glDisable(GL10.GL_DEPTH_TEST)
     }
 
-    private fun applyRollingRotation3D(dx: Float, dy: Float) {
-        val distance = hypot(dx, dy)
-        if (distance <= 1e-6f || ballRadius <= 0.0f) return
-
-        // Axis perpendicular to motion on the pitch plane: (-dy, dx, 0) / distance
-        val axisX = -dy / distance
-        val axisY = dx / distance
-        val halfAngle = (distance / ballRadius) * 0.5f
-        val s = sin(halfAngle)
-        val c = cos(halfAngle)
-
-        val dqx = axisX * s
-        val dqy = axisY * s
-        val dqw = c
-
-        // World-space pre-multiplication: q' = dq * q
-        val nx = (dqw * rotQx) + (dqx * rotQw) + (dqy * rotQz)
-        val ny = (dqw * rotQy) - (dqx * rotQz) + (dqy * rotQw)
-        val nz = (dqw * rotQz) + (dqx * rotQy) - (dqy * rotQx)
-        val nw = (dqw * rotQw) - (dqx * rotQx) - (dqy * rotQy)
-
-        val norm = sqrt((nx * nx) + (ny * ny) + (nz * nz) + (nw * nw))
-        if (norm > 1e-6f) {
-            rotQx = nx / norm
-            rotQy = ny / norm
-            rotQz = nz / norm
-            rotQw = nw / norm
-            updateRotationMatrixFromQuaternion()
-        }
-    }
-
-    private fun updateRotationMatrixFromQuaternion() {
-        val xx = rotQx * rotQx
-        val yy = rotQy * rotQy
-        val zz = rotQz * rotQz
-        val xy = rotQx * rotQy
-        val xz = rotQx * rotQz
-        val yz = rotQy * rotQz
-        val wx = rotQw * rotQx
-        val wy = rotQw * rotQy
-        val wz = rotQw * rotQz
-
-        // OpenGL column-major 4x4 rotation matrix
-        ballRotationMatrix[0] = 1.0f - (2.0f * (yy + zz))
-        ballRotationMatrix[1] = 2.0f * (xy + wz)
-        ballRotationMatrix[2] = 2.0f * (xz - wy)
-        ballRotationMatrix[3] = 0.0f
-
-        ballRotationMatrix[4] = 2.0f * (xy - wz)
-        ballRotationMatrix[5] = 1.0f - (2.0f * (xx + zz))
-        ballRotationMatrix[6] = 2.0f * (yz + wx)
-        ballRotationMatrix[7] = 0.0f
-
-        ballRotationMatrix[8] = 2.0f * (xz + wy)
-        ballRotationMatrix[9] = 2.0f * (yz - wx)
-        ballRotationMatrix[10] = 1.0f - (2.0f * (xx + yy))
-        ballRotationMatrix[11] = 0.0f
-
-        ballRotationMatrix[12] = 0.0f
-        ballRotationMatrix[13] = 0.0f
-        ballRotationMatrix[14] = 0.0f
-        ballRotationMatrix[15] = 1.0f
-    }
-
-    private fun notifyBallPosition() {
-        val callback = onBallPositionChanged ?: return
+    private fun notifyBallsPositions() {
+        val callback = onBallsPositionsChanged ?: return
         if (surfaceWidth <= 0 || surfaceHeight <= 0) return
 
-        val centerXPx = ((ballX + halfWidth) / (2.0f * halfWidth)) * surfaceWidth
-        val centerYPx = ((halfHeight - ballY) / (2.0f * halfHeight)) * surfaceHeight
-        val radiusPx = (ballRadius / (2.0f * halfHeight)) * surfaceHeight
-        callback(centerXPx, centerYPx, radiusPx)
+        val centers = FloatArray(balls.size * 2)
+        val invWorldW = 1.0f / (2.0f * halfWidth)
+        val invWorldH = 1.0f / (2.0f * halfHeight)
+        for (i in balls.indices) {
+            val ball = balls[i]
+            centers[i * 2] = ((ball.x + halfWidth) * invWorldW) * surfaceWidth
+            centers[(i * 2) + 1] = ((halfHeight - ball.y) * invWorldH) * surfaceHeight
+        }
+        val radiusPx = (ballRadius * invWorldH) * surfaceHeight
+        callback(centers, radiusPx)
     }
 
     private fun normalizeTilt(tiltRad: Float): Float {
@@ -863,132 +1032,353 @@ class MyRenderer(
         val deltaSec = ((nowNs - lastFrameTimeNs) / 1_000_000_000.0f)
             .coerceIn(0.0f, MAX_DELTA_TIME_SEC)
         lastFrameTimeNs = nowNs
+        if (deltaSec <= 0.0f) return
 
         val normX = normalizeTilt(tiltX)
         val normY = normalizeTilt(tiltY)
+        val tiltMag = hypot(normX, normY)
 
         val worldWidth = 2.0f * halfWidth
         val maxAccel = MAX_ACCEL_SCREEN_WIDTHS_PER_SEC2 * worldWidth
         val maxSpeed = MAX_SPEED_SCREEN_WIDTHS_PER_SEC * worldWidth
-
-        // Acceleration proportional to device tilt (derived from gyroscope integration)
-        velocityX += normX * maxAccel * deltaSec
-        velocityY += normY * maxAccel * deltaSec
-
-        // Smooth rolling drag so speed is predictable and settles cleanly when held flat
-        val damping = exp(-FRICTION * deltaSec)
-        velocityX *= damping
-        velocityY *= damping
-
-        if (normX == 0.0f && abs(velocityX) < STOP_VELOCITY_THRESHOLD) {
-            velocityX = 0.0f
-        }
-        if (normY == 0.0f && abs(velocityY) < STOP_VELOCITY_THRESHOLD) {
-            velocityY = 0.0f
-        }
-
-        velocityX = velocityX.coerceIn(-maxSpeed, maxSpeed)
-        velocityY = velocityY.coerceIn(-maxSpeed, maxSpeed)
-
-        val prevBallX = ballX
-        val prevBallY = ballY
-
-        ballX += velocityX * deltaSec
-        ballY += velocityY * deltaSec
-
         val maxX = max(0.0f, halfWidth - ballRadius)
         val maxY = max(0.0f, halfHeight - ballRadius)
-
-        // Task 6: Newton's 3rd law bounce with half the impact speed (energy absorption by edge)
         val minBounceSpeed = MIN_BOUNCE_SPEED_RATIO * maxSpeed
-        var impactSpeed = 0.0f
+        val ballRestitutionThreshold = BALL_RESTITUTION_THRESHOLD_RATIO * maxSpeed
+        val minBallCenterDist = 2.0f * ballRadius
+        val minBallCenterDistSq = minBallCenterDist * minBallCenterDist
+        val toppleContactDist = ballRadius * TOPPLING_CONTACT_FACTOR
+        val toppleContactDistSq = toppleContactDist * toppleContactDist
+        val subDt = deltaSec / PHYSICS_SUBSTEPS
+        val hasMultipleBalls = balls.size > 1
 
-        if (ballX >= maxX) {
-            ballX = maxX
-            if (velocityX > 0.0f) {
-                val hitSpeed = velocityX
-                if (hitSpeed >= minBounceSpeed) {
-                    velocityX = -hitSpeed * BOUNCE_RESTITUTION
-                    impactSpeed = max(impactSpeed, hitSpeed)
-                    touchingRight = false
-                } else {
-                    if (!touchingRight && hitSpeed >= STOP_VELOCITY_THRESHOLD) {
-                        impactSpeed = max(impactSpeed, hitSpeed)
-                    }
-                    touchingRight = true
-                    velocityX = 0.0f
-                }
-            }
-        } else if (ballX < maxX - EDGE_RELEASE_MARGIN) {
-            touchingRight = false
+        // Snapshot frame start positions and clear per-frame edge impact accumulator
+        for (ball in balls) {
+            ball.prevX = ball.x
+            ball.prevY = ball.y
+            ball.frameMaxImpactSpeed = 0.0f
         }
 
-        if (ballX <= -maxX) {
-            ballX = -maxX
-            if (velocityX < 0.0f) {
-                val hitSpeed = -velocityX
-                if (hitSpeed >= minBounceSpeed) {
-                    velocityX = hitSpeed * BOUNCE_RESTITUTION
-                    impactSpeed = max(impactSpeed, hitSpeed)
-                    touchingLeft = false
-                } else {
-                    if (!touchingLeft && hitSpeed >= STOP_VELOCITY_THRESHOLD) {
-                        impactSpeed = max(impactSpeed, hitSpeed)
+        val gx = normX * maxAccel
+        val gy = normY * maxAccel
+        val gMag = hypot(gx, gy)
+        val gHatX = if (gMag > 1e-5f) gx / gMag else 0.0f
+        val gHatY = if (gMag > 1e-5f) gy / gMag else 0.0f
+
+        repeat(PHYSICS_SUBSTEPS) {
+            // 1. Integrate acceleration, subtle grass variation, damping, and motion
+            for (ball in balls) {
+                var ax = gx * ball.accelScale
+                var ay = gy * ball.accelScale
+
+                // Subtle spatial grass micro-deflection when multiple balls are rolling so they diverge organically
+                if (hasMultipleBalls && tiltMag > 0.0f) {
+                    val turfWave = sin((ball.x * 3.1f) + (ball.y * 2.7f) + ball.turfPhase) *
+                        cos((ball.x * 1.9f) - (ball.y * 3.5f) - (ball.turfPhase * 0.7f))
+                    val lateralStrength = gMag * TURF_CURL_STRENGTH * turfWave
+                    ax += -gHatY * lateralStrength
+                    ay += gHatX * lateralStrength
+                }
+
+                ball.vx += ax * subDt
+                ball.vy += ay * subDt
+
+                val damping = exp(-FRICTION * ball.frictionScale * subDt)
+                ball.vx *= damping
+                ball.vy *= damping
+
+                if (normX == 0.0f && abs(ball.vx) < STOP_VELOCITY_THRESHOLD) {
+                    ball.vx = 0.0f
+                }
+                if (normY == 0.0f && abs(ball.vy) < STOP_VELOCITY_THRESHOLD) {
+                    ball.vy = 0.0f
+                }
+
+                val speed = hypot(ball.vx, ball.vy)
+                if (speed > maxSpeed) {
+                    val scale = maxSpeed / speed
+                    ball.vx *= scale
+                    ball.vy *= scale
+                }
+
+                ball.x += ball.vx * subDt
+                ball.y += ball.vy * subDt
+            }
+
+            // 2. Natural toppling for stacked balls (unstable equilibrium on round spheres)
+            if (hasMultipleBalls && gMag > 0.05f * maxAccel) {
+                applyStackToppling(
+                    gx = gx,
+                    gy = gy,
+                    gMag = gMag,
+                    gHatX = gHatX,
+                    gHatY = gHatY,
+                    subDt = subDt,
+                    toppleContactDistSq = toppleContactDistSq,
+                    maxX = maxX,
+                    maxY = maxY,
+                )
+            }
+
+            // 3. Iteratively resolve ball-to-ball collisions (no score/sound) and edge bounces (score/sound)
+            repeat(COLLISION_SOLVER_ITERATIONS) {
+                val count = balls.size
+                for (i in 0 until count) {
+                    val a = balls[i]
+                    for (j in i + 1 until count) {
+                        val b = balls[j]
+                        val dx = b.x - a.x
+                        val dy = b.y - a.y
+                        val distSq = (dx * dx) + (dy * dy)
+                        if (distSq < minBallCenterDistSq) {
+                            val dist = sqrt(distSq)
+                            val nx: Float
+                            val ny: Float
+                            if (dist > 1e-5f) {
+                                nx = dx / dist
+                                ny = dy / dist
+                            } else {
+                                nx = 1.0f
+                                ny = 0.0f
+                            }
+
+                            // Mass-weighted positional separation
+                            val overlap = minBallCenterDist - dist
+                            val invMassSum = a.invMass + b.invMass
+                            val ratioA = a.invMass / invMassSum
+                            val ratioB = b.invMass / invMassSum
+                            a.x -= nx * overlap * ratioA
+                            a.y -= ny * overlap * ratioA
+                            b.x += nx * overlap * ratioB
+                            b.y += ny * overlap * ratioB
+
+                            // Elastic/semi-elastic normal impulse + mild tangential friction (no score/sound)
+                            val relVx = b.vx - a.vx
+                            val relVy = b.vy - a.vy
+                            val velAlongNormal = (relVx * nx) + (relVy * ny)
+                            if (velAlongNormal < 0.0f) {
+                                val restitution = if (-velAlongNormal > ballRestitutionThreshold) {
+                                    BALL_BALL_RESTITUTION
+                                } else {
+                                    0.0f
+                                }
+                                val impulseMag = (-(1.0f + restitution) * velAlongNormal) / invMassSum
+                                val impX = impulseMag * nx
+                                val impY = impulseMag * ny
+                                a.vx -= impX * a.invMass
+                                a.vy -= impY * a.invMass
+                                b.vx += impX * b.invMass
+                                b.vy += impY * b.invMass
+
+                                // Subtle tangential friction on glancing hits
+                                val tx = -ny
+                                val ty = nx
+                                val velAlongTangent = (relVx * tx) + (relVy * ty)
+                                val maxFrictionImpulse = impulseMag * BALL_BALL_TANGENTIAL_FRICTION
+                                val rawFrictionImpulse = (-velAlongTangent) / invMassSum
+                                val frictionImpulse = rawFrictionImpulse.coerceIn(
+                                    -maxFrictionImpulse,
+                                    maxFrictionImpulse,
+                                )
+                                a.vx -= frictionImpulse * tx * a.invMass
+                                a.vy -= frictionImpulse * ty * a.invMass
+                                b.vx += frictionImpulse * tx * b.invMass
+                                b.vy += frictionImpulse * ty * b.invMass
+                            }
+                        }
                     }
-                    touchingLeft = true
-                    velocityX = 0.0f
+                }
+
+                // Edge collisions for every ball (every ball scores points & triggers feedback on edge hits)
+                for (ball in balls) {
+                    if (ball.x >= maxX) {
+                        ball.x = maxX
+                        if (ball.vx > 0.0f) {
+                            val hitSpeed = ball.vx
+                            if (hitSpeed >= minBounceSpeed) {
+                                ball.vx = -hitSpeed * ball.edgeRestitution
+                                ball.frameMaxImpactSpeed = max(ball.frameMaxImpactSpeed, hitSpeed)
+                                ball.touchingRight = false
+                            } else {
+                                if (!ball.touchingRight && hitSpeed >= STOP_VELOCITY_THRESHOLD) {
+                                    ball.frameMaxImpactSpeed = max(ball.frameMaxImpactSpeed, hitSpeed)
+                                }
+                                ball.touchingRight = true
+                                ball.vx = 0.0f
+                            }
+                        }
+                    } else if (ball.x < maxX - EDGE_RELEASE_MARGIN) {
+                        ball.touchingRight = false
+                    }
+
+                    if (ball.x <= -maxX) {
+                        ball.x = -maxX
+                        if (ball.vx < 0.0f) {
+                            val hitSpeed = -ball.vx
+                            if (hitSpeed >= minBounceSpeed) {
+                                ball.vx = hitSpeed * ball.edgeRestitution
+                                ball.frameMaxImpactSpeed = max(ball.frameMaxImpactSpeed, hitSpeed)
+                                ball.touchingLeft = false
+                            } else {
+                                if (!ball.touchingLeft && hitSpeed >= STOP_VELOCITY_THRESHOLD) {
+                                    ball.frameMaxImpactSpeed = max(ball.frameMaxImpactSpeed, hitSpeed)
+                                }
+                                ball.touchingLeft = true
+                                ball.vx = 0.0f
+                            }
+                        }
+                    } else if (ball.x > -maxX + EDGE_RELEASE_MARGIN) {
+                        ball.touchingLeft = false
+                    }
+
+                    if (ball.y >= maxY) {
+                        ball.y = maxY
+                        if (ball.vy > 0.0f) {
+                            val hitSpeed = ball.vy
+                            if (hitSpeed >= minBounceSpeed) {
+                                ball.vy = -hitSpeed * ball.edgeRestitution
+                                ball.frameMaxImpactSpeed = max(ball.frameMaxImpactSpeed, hitSpeed)
+                                ball.touchingTop = false
+                            } else {
+                                if (!ball.touchingTop && hitSpeed >= STOP_VELOCITY_THRESHOLD) {
+                                    ball.frameMaxImpactSpeed = max(ball.frameMaxImpactSpeed, hitSpeed)
+                                }
+                                ball.touchingTop = true
+                                ball.vy = 0.0f
+                            }
+                        }
+                    } else if (ball.y < maxY - EDGE_RELEASE_MARGIN) {
+                        ball.touchingTop = false
+                    }
+
+                    if (ball.y <= -maxY) {
+                        ball.y = -maxY
+                        if (ball.vy < 0.0f) {
+                            val hitSpeed = -ball.vy
+                            if (hitSpeed >= minBounceSpeed) {
+                                ball.vy = hitSpeed * ball.edgeRestitution
+                                ball.frameMaxImpactSpeed = max(ball.frameMaxImpactSpeed, hitSpeed)
+                                ball.touchingBottom = false
+                            } else {
+                                if (!ball.touchingBottom && hitSpeed >= STOP_VELOCITY_THRESHOLD) {
+                                    ball.frameMaxImpactSpeed = max(ball.frameMaxImpactSpeed, hitSpeed)
+                                }
+                                ball.touchingBottom = true
+                                ball.vy = 0.0f
+                            }
+                        }
+                    } else if (ball.y > -maxY + EDGE_RELEASE_MARGIN) {
+                        ball.touchingBottom = false
+                    }
                 }
             }
-        } else if (ballX > -maxX + EDGE_RELEASE_MARGIN) {
-            touchingLeft = false
         }
 
-        if (ballY >= maxY) {
-            ballY = maxY
-            if (velocityY > 0.0f) {
-                val hitSpeed = velocityY
-                if (hitSpeed >= minBounceSpeed) {
-                    velocityY = -hitSpeed * BOUNCE_RESTITUTION
-                    impactSpeed = max(impactSpeed, hitSpeed)
-                    touchingTop = false
-                } else {
-                    if (!touchingTop && hitSpeed >= STOP_VELOCITY_THRESHOLD) {
-                        impactSpeed = max(impactSpeed, hitSpeed)
-                    }
-                    touchingTop = true
-                    velocityY = 0.0f
-                }
+        // 4. Fire edge-hit feedback once per ball per frame and apply true 3D rolling rotation
+        for (ball in balls) {
+            if (ball.frameMaxImpactSpeed > 0.0f && maxSpeed > 0.0f) {
+                val intensity = (ball.frameMaxImpactSpeed / maxSpeed).coerceIn(0.25f, 1.0f)
+                onEdgeHit?.invoke(intensity)
             }
-        } else if (ballY < maxY - EDGE_RELEASE_MARGIN) {
-            touchingTop = false
+            ball.applyRollingRotation3D(ball.x - ball.prevX, ball.y - ball.prevY, ballRadius)
         }
+    }
 
-        if (ballY <= -maxY) {
-            ballY = -maxY
-            if (velocityY < 0.0f) {
-                val hitSpeed = -velocityY
-                if (hitSpeed >= minBounceSpeed) {
-                    velocityY = hitSpeed * BOUNCE_RESTITUTION
-                    impactSpeed = max(impactSpeed, hitSpeed)
-                    touchingBottom = false
+    /**
+     * Simulates natural unstable equilibrium for round spheres stacked along the tilt direction.
+     * - Off-center balls accelerate smoothly down the curved shoulder of the lower ball (or wedge two loose lower balls apart).
+     * - Dead-center vertical towers (e.g. 2-3 balls stacked directly on top of each other) break symmetry and topple sideways
+     *   away from any blocking wall instead of balancing stiffly.
+     * - Balls nestled symmetrically in a braced 2-ball pyramid valley have opposing slope forces that cancel cleanly.
+     */
+    private fun applyStackToppling(
+        gx: Float,
+        gy: Float,
+        gMag: Float,
+        gHatX: Float,
+        gHatY: Float,
+        subDt: Float,
+        toppleContactDistSq: Float,
+        maxX: Float,
+        maxY: Float,
+    ) {
+        val count = balls.size
+        val wallMargin = ballRadius * 0.18f
+
+        for (i in 0 until count) {
+            val a = balls[i]
+            for (j in i + 1 until count) {
+                val b = balls[j]
+                val dx = b.x - a.x
+                val dy = b.y - a.y
+                val distSq = (dx * dx) + (dy * dy)
+                if (distSq >= toppleContactDistSq || distSq <= 1e-8f) continue
+
+                val invDist = 1.0f / sqrt(distSq)
+                val nx = dx * invDist
+                val ny = dy * invDist
+
+                // Align < 0 means B is uphill/on top of A; align > 0 means A is uphill/on top of B
+                val align = (nx * gHatX) + (ny * gHatY)
+                val absAlign = abs(align)
+                if (absAlign < 0.50f) continue
+
+                val upper: Ball
+                val lower: Ball
+                val upNx: Float
+                val upNy: Float
+                if (align < 0.0f) {
+                    upper = b
+                    lower = a
+                    upNx = nx
+                    upNy = ny
                 } else {
-                    if (!touchingBottom && hitSpeed >= STOP_VELOCITY_THRESHOLD) {
-                        impactSpeed = max(impactSpeed, hitSpeed)
-                    }
-                    touchingBottom = true
-                    velocityY = 0.0f
+                    upper = a
+                    lower = b
+                    upNx = -nx
+                    upNy = -ny
                 }
+
+                // Unit tangent perpendicular to the contact normal
+                val tx = -upNy
+                val ty = upNx
+                val gTangent = (gx * tx) + (gy * ty)
+                val relVt = ((upper.vx - lower.vx) * tx) + ((upper.vy - lower.vy) * ty)
+
+                // 1. Real downhill slope roll-off along the lower ball's curvature
+                var tangentAccel = gTangent * 0.65f
+
+                // 2. Unstable-equilibrium symmetry breaker when nearly dead-center stacked (within ~25 deg of vertical)
+                if (absAlign > 0.90f) {
+                    val instability = ((absAlign - 0.90f) / 0.10f).coerceIn(0.0f, 1.0f)
+                    var tipSign = when {
+                        abs(gTangent) > 0.04f * gMag -> if (gTangent > 0.0f) 1.0f else -1.0f
+                        abs(relVt) > 0.02f -> if (relVt > 0.0f) 1.0f else -1.0f
+                        else -> upper.toppleBias
+                    }
+
+                    // If tipping directly into a pitch wall that the upper ball is pressed against, tip away into the pitch
+                    val candX = tx * tipSign
+                    val candY = ty * tipSign
+                    val blockedByWall =
+                        (upper.x >= maxX - wallMargin && candX > 0.25f) ||
+                        (upper.x <= -maxX + wallMargin && candX < -0.25f) ||
+                        (upper.y >= maxY - wallMargin && candY > 0.25f) ||
+                        (upper.y <= -maxY + wallMargin && candY < -0.25f)
+                    if (blockedByWall) {
+                        tipSign = -tipSign
+                    }
+
+                    tangentAccel += tipSign * gMag * (0.45f + (0.75f * instability))
+                }
+
+                val dv = tangentAccel * subDt
+                upper.vx += tx * dv
+                upper.vy += ty * dv
+                // Reaction push on the lower ball so towers buckle naturally and loose lower balls can wedge apart
+                lower.vx -= tx * dv * 0.45f
+                lower.vy -= ty * dv * 0.45f
             }
-        } else if (ballY > -maxY + EDGE_RELEASE_MARGIN) {
-            touchingBottom = false
-        }
-
-        // True 3D rolling rotation proportional to actual travel along the pitch
-        applyRollingRotation3D(ballX - prevBallX, ballY - prevBallY)
-
-        if (impactSpeed > 0.0f && maxSpeed > 0.0f) {
-            val intensity = (impactSpeed / maxSpeed).coerceIn(0.25f, 1.0f)
-            onEdgeHit?.invoke(intensity)
         }
     }
 }
