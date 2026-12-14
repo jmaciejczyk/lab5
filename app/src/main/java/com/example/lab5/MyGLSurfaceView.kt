@@ -5,8 +5,11 @@ import android.opengl.GLSurfaceView
 
 /* Canvas implementation */
 
-class MyGLSurfaceView(context: Context?) : GLSurfaceView(context) {
-    private val renderer = MyRenderer()
+class MyGLSurfaceView @JvmOverloads constructor(
+    context: Context?,
+    onEdgeHit: ((impactIntensity: Float) -> Unit)? = null,
+) : GLSurfaceView(context) {
+    private val renderer = MyRenderer(onEdgeHit)
 
     init {
         // Setting the renderer (painter) in the body of the base constructor

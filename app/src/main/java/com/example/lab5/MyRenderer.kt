@@ -15,7 +15,9 @@ import kotlin.math.sin
 
 /* Implementation of a renderer - a painter on a canvas */
 
-class MyRenderer : GLSurfaceView.Renderer {
+class MyRenderer(
+    private val onEdgeHit: ((impactIntensity: Float) -> Unit)? = null,
+) : GLSurfaceView.Renderer {
     companion object {
         private const val CIRCLE_SEGMENTS = 64
         private const val BALL_RADIUS_RATIO = 0.10f // 10% of the longer screen edge
@@ -25,6 +27,7 @@ class MyRenderer : GLSurfaceView.Renderer {
         private const val FRICTION = 2.4f // smooth rolling drag; gives consistent terminal speed per tilt angle
         private const val MAX_SPEED_SCREEN_WIDTHS_PER_SEC = 0.75f
         private const val STOP_VELOCITY_THRESHOLD = 0.02f
+        private const val EDGE_RELEASE_MARGIN = 0.01f
         private const val MAX_DELTA_TIME_SEC = 0.05f
     }
 
@@ -40,6 +43,12 @@ class MyRenderer : GLSurfaceView.Renderer {
     private var ballY = 0.0f
     private var velocityX = 0.0f
     private var velocityY = 0.0f
+
+    // Track edge contact so impact triggers once per collision rather than continuously while resting
+    private var touchingLeft = false
+    private var touchingRight = false
+    private var touchingTop = false
+    private var touchingBottom = false
 
     // Latest integrated gyroscope tilt angles mapped to screen X/Y (written on main thread, read on GL thread)
     @Volatile
@@ -193,21 +202,56 @@ class MyRenderer : GLSurfaceView.Renderer {
         val maxX = max(0.0f, halfWidth - ballRadius)
         val maxY = max(0.0f, halfHeight - ballRadius)
 
-        // Task 2: Ball stops at screen edges (no bounce) and requires reversing direction to move away
+        // Task 2 & 3: Ball stops at screen edges (no bounce) and triggers impact vibration on hit
+        var impactSpeed = 0.0f
+
         if (ballX >= maxX) {
             ballX = maxX
+            if (!touchingRight && velocityX > 0.0f) {
+                impactSpeed = max(impactSpeed, abs(velocityX))
+                touchingRight = true
+            }
             if (velocityX > 0.0f) velocityX = 0.0f
-        } else if (ballX <= -maxX) {
+        } else if (ballX < maxX - EDGE_RELEASE_MARGIN) {
+            touchingRight = false
+        }
+
+        if (ballX <= -maxX) {
             ballX = -maxX
+            if (!touchingLeft && velocityX < 0.0f) {
+                impactSpeed = max(impactSpeed, abs(velocityX))
+                touchingLeft = true
+            }
             if (velocityX < 0.0f) velocityX = 0.0f
+        } else if (ballX > -maxX + EDGE_RELEASE_MARGIN) {
+            touchingLeft = false
         }
 
         if (ballY >= maxY) {
             ballY = maxY
+            if (!touchingTop && velocityY > 0.0f) {
+                impactSpeed = max(impactSpeed, abs(velocityY))
+                touchingTop = true
+            }
             if (velocityY > 0.0f) velocityY = 0.0f
-        } else if (ballY <= -maxY) {
+        } else if (ballY < maxY - EDGE_RELEASE_MARGIN) {
+            touchingTop = false
+        }
+
+        if (ballY <= -maxY) {
             ballY = -maxY
+            if (!touchingBottom && velocityY < 0.0f) {
+                impactSpeed = max(impactSpeed, abs(velocityY))
+                touchingBottom = true
+            }
             if (velocityY < 0.0f) velocityY = 0.0f
+        } else if (ballY > -maxY + EDGE_RELEASE_MARGIN) {
+            touchingBottom = false
+        }
+
+        if (impactSpeed > 0.0f && maxSpeed > 0.0f) {
+            val intensity = (impactSpeed / maxSpeed).coerceIn(0.25f, 1.0f)
+            onEdgeHit?.invoke(intensity)
         }
     }
 }

@@ -6,11 +6,15 @@ import android.os.Bundle
 class MainActivity : AppCompatActivity() {
     private lateinit var glSurfaceView: MyGLSurfaceView
     private lateinit var mySensor: MySensor
+    private lateinit var myVibrator: MyVibrator
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        glSurfaceView = MyGLSurfaceView(applicationContext)
+        myVibrator = MyVibrator(applicationContext)
+        glSurfaceView = MyGLSurfaceView(applicationContext) { impactIntensity ->
+            myVibrator.vibrateImpact(impactIntensity)
+        }
         setContentView(glSurfaceView)
 
         mySensor = MySensor(this) { tiltX, tiltY ->
@@ -27,6 +31,7 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         mySensor.stop()
+        myVibrator.cancel()
         glSurfaceView.onPause()
     }
 }
