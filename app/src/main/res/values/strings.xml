@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">Lab5</string>
+    <string name="hit_counter_initial">Uderzenia: 0</string>
+    <string name="hit_counter_format">Uderzenia: %1$d</string>
 </resources>

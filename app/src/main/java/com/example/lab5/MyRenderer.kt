@@ -17,6 +17,7 @@ import kotlin.math.sin
 
 class MyRenderer(
     private val onEdgeHit: ((impactIntensity: Float) -> Unit)? = null,
+    private val onBallPositionChanged: ((centerXPx: Float, centerYPx: Float, radiusPx: Float) -> Unit)? = null,
 ) : GLSurfaceView.Renderer {
     companion object {
         private const val CIRCLE_SEGMENTS = 64
@@ -34,6 +35,8 @@ class MyRenderer(
     private val circleVertexCount = CIRCLE_SEGMENTS + 2 // center + perimeter + closing vertex
     private val circleVerticesBuffer: FloatBuffer
 
+    private var surfaceWidth = 0
+    private var surfaceHeight = 0
     private var halfWidth = 1.0f
     private var halfHeight = 1.0f
     private var ballRadius = 0.2f
@@ -100,6 +103,9 @@ class MyRenderer(
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
         if (gl == null || (width <= 0) || (height <= 0)) return
 
+        surfaceWidth = width
+        surfaceHeight = height
+
         gl.glViewport(0, 0, width, height)
 
         // Use orthographic projection scaled by aspect ratio so 1 unit in X == 1 unit in Y
@@ -126,12 +132,14 @@ class MyRenderer(
         val maxY = max(0.0f, halfHeight - ballRadius)
         ballX = ballX.coerceIn(-maxX, maxX)
         ballY = ballY.coerceIn(-maxY, maxY)
+        notifyBallPosition()
     }
 
     override fun onDrawFrame(gl: GL10?) {
         if (gl == null) return
 
         updatePhysics()
+        notifyBallPosition()
 
         gl.glClear(GL10.GL_COLOR_BUFFER_BIT or GL10.GL_DEPTH_BUFFER_BIT)
 
@@ -149,6 +157,16 @@ class MyRenderer(
         gl.glVertexPointer(3, GL10.GL_FLOAT, 0, circleVerticesBuffer)
         gl.glDrawArrays(GL10.GL_TRIANGLE_FAN, 0, circleVertexCount)
         gl.glDisableClientState(GL10.GL_VERTEX_ARRAY)
+    }
+
+    private fun notifyBallPosition() {
+        val callback = onBallPositionChanged ?: return
+        if (surfaceWidth <= 0 || surfaceHeight <= 0) return
+
+        val centerXPx = ((ballX + halfWidth) / (2.0f * halfWidth)) * surfaceWidth
+        val centerYPx = ((halfHeight - ballY) / (2.0f * halfHeight)) * surfaceHeight
+        val radiusPx = (ballRadius / (2.0f * halfHeight)) * surfaceHeight
+        callback(centerXPx, centerYPx, radiusPx)
     }
 
     private fun normalizeTilt(tiltRad: Float): Float {
