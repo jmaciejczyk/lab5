@@ -14,6 +14,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.sin
 
@@ -34,6 +35,8 @@ class MyRenderer(
         private const val MAX_SPEED_SCREEN_WIDTHS_PER_SEC = 0.75f
         private const val BOUNCE_RESTITUTION = 0.5f // Newton's 3rd law with 50% energy loss on edge impact
         private const val MIN_BOUNCE_SPEED_RATIO = 0.10f // settle cleanly below 10% of maxSpeed to avoid micro-jitter
+        private const val HORIZONTAL_SPIN_DOMINANCE = 0.35f // only switch CW/CCW when horizontal motion is clear
+        private const val SPIN_RESPONSE_RATE = 10.0f // smooth angular inertia so spin never snaps harshly
         private const val STOP_VELOCITY_THRESHOLD = 0.02f
         private const val EDGE_RELEASE_MARGIN = 0.01f
         private const val MAX_DELTA_TIME_SEC = 0.05f
@@ -59,6 +62,12 @@ class MyRenderer(
     private var ballY = 0.0f
     private var velocityX = 0.0f
     private var velocityY = 0.0f
+    private var ballRotationDeg = 0.0f
+    private var angularVelocityDegPerSec = 0.0f
+    private var preferredSpinSign = -1.0f // -1 (CW), +1 (CCW)
+    private var lastOpenVxSign = 0.0f
+    private var wasSpinningAtWall = false
+    private var wasBallStopped = true
 
     // Track edge contact so impact triggers once per collision rather than continuously while resting
     private var touchingLeft = false
@@ -247,9 +256,10 @@ class MyRenderer(
             gl.glDrawArrays(GL10.GL_TRIANGLE_STRIP, 0, 4)
         }
 
-        // Draw textured ball
+        // Draw textured ball rotated proportionally to its movement speed
         gl.glLoadIdentity()
         gl.glTranslatef(ballX, ballY, 0.0f)
+        gl.glRotatef(ballRotationDeg, 0.0f, 0.0f, 1.0f)
         gl.glScalef(ballRadius, ballRadius, 1.0f)
         if (ballTextureId != 0) {
             gl.glBindTexture(GL10.GL_TEXTURE_2D, ballTextureId)
@@ -323,6 +333,9 @@ class MyRenderer(
 
         velocityX = velocityX.coerceIn(-maxSpeed, maxSpeed)
         velocityY = velocityY.coerceIn(-maxSpeed, maxSpeed)
+
+        val prevBallX = ballX
+        val prevBallY = ballY
 
         ballX += velocityX * deltaSec
         ballY += velocityY * deltaSec
@@ -412,6 +425,68 @@ class MyRenderer(
             }
         } else if (ballY > -maxY + EDGE_RELEASE_MARGIN) {
             touchingBottom = false
+        }
+
+        // Task 7: Smooth rotation proportional to speed with no-slip rolling on walls and momentum preservation on detach
+        if (deltaSec > 0.0f && ballRadius > 0.0f) {
+            val actualVx = (ballX - prevBallX) / deltaSec
+            val actualVy = (ballY - prevBallY) / deltaSec
+            val actualSpeed = hypot(actualVx, actualVy)
+
+            if (actualSpeed >= STOP_VELOCITY_THRESHOLD) {
+                val nearTop = ballY >= maxY - EDGE_RELEASE_MARGIN
+                val nearBottom = ballY <= -maxY + EDGE_RELEASE_MARGIN
+                val nearLeft = ballX <= -maxX + EDGE_RELEASE_MARGIN
+                val nearRight = ballX >= maxX - EDGE_RELEASE_MARGIN
+
+                val horizontalDominant = abs(actualVx) > HORIZONTAL_SPIN_DOMINANCE * actualSpeed
+                val verticalDominant = abs(actualVy) > HORIZONTAL_SPIN_DOMINANCE * actualSpeed
+
+                val wallRollingSign: Float? = when {
+                    nearTop && horizontalDominant -> if (actualVx >= 0.0f) 1.0f else -1.0f
+                    nearBottom && horizontalDominant -> if (actualVx >= 0.0f) -1.0f else 1.0f
+                    nearLeft && verticalDominant -> if (actualVy >= 0.0f) 1.0f else -1.0f
+                    nearRight && verticalDominant -> if (actualVy >= 0.0f) -1.0f else 1.0f
+                    else -> null
+                }
+
+                if (wallRollingSign != null) {
+                    preferredSpinSign = wallRollingSign
+                    wasSpinningAtWall = true
+                    if (horizontalDominant) {
+                        lastOpenVxSign = if (actualVx >= 0.0f) 1.0f else -1.0f
+                    }
+                } else if (horizontalDominant) {
+                    val currentVxSign = if (actualVx >= 0.0f) 1.0f else -1.0f
+                    if (wasBallStopped) {
+                        preferredSpinSign = -currentVxSign
+                    } else if (!wasSpinningAtWall && lastOpenVxSign != 0.0f && currentVxSign != lastOpenVxSign) {
+                        preferredSpinSign = -preferredSpinSign
+                    }
+                    // On wall detach (wasSpinningAtWall == true), preserve current spin angular momentum
+                    lastOpenVxSign = currentVxSign
+                    wasSpinningAtWall = false
+                }
+
+                wasBallStopped = false
+
+                val targetAngularVel =
+                    preferredSpinSign * Math.toDegrees((actualSpeed / ballRadius).toDouble()).toFloat()
+                val blend = 1.0f - exp(-SPIN_RESPONSE_RATE * deltaSec)
+                angularVelocityDegPerSec += (targetAngularVel - angularVelocityDegPerSec) * blend
+            } else {
+                // Stop rotation promptly when the ball comes to rest
+                val stopBlend = 1.0f - exp(-(SPIN_RESPONSE_RATE * 2.0f) * deltaSec)
+                angularVelocityDegPerSec *= (1.0f - stopBlend)
+                if (abs(angularVelocityDegPerSec) < 2.0f) {
+                    angularVelocityDegPerSec = 0.0f
+                }
+                wasBallStopped = true
+                wasSpinningAtWall = false
+                lastOpenVxSign = 0.0f
+            }
+
+            ballRotationDeg = (ballRotationDeg + (angularVelocityDegPerSec * deltaSec)) % 360.0f
         }
 
         if (impactSpeed > 0.0f && maxSpeed > 0.0f) {
