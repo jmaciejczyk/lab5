@@ -29,9 +29,11 @@ class MyRenderer(
         private const val BALL_RADIUS_RATIO = 0.10f // 10% of the longer screen edge
         private const val TILT_DEADZONE_RAD = 0.09f // ~5 deg neutral zone (handles camera bump when flat)
         private const val MAX_EFFECTIVE_TILT_RAD = 0.60f // ~34 deg reaches full acceleration
-        private const val MAX_ACCEL_SCREEN_WIDTHS_PER_SEC2 = 1.8f
-        private const val FRICTION = 2.4f // smooth rolling drag; gives consistent terminal speed per tilt angle
+        private const val MAX_ACCEL_SCREEN_WIDTHS_PER_SEC2 = 1.5f
+        private const val FRICTION = 1.8f // smooth rolling drag; lets rebounds travel visibly after impact
         private const val MAX_SPEED_SCREEN_WIDTHS_PER_SEC = 0.75f
+        private const val BOUNCE_RESTITUTION = 0.5f // Newton's 3rd law with 50% energy loss on edge impact
+        private const val MIN_BOUNCE_SPEED_RATIO = 0.10f // settle cleanly below 10% of maxSpeed to avoid micro-jitter
         private const val STOP_VELOCITY_THRESHOLD = 0.02f
         private const val EDGE_RELEASE_MARGIN = 0.01f
         private const val MAX_DELTA_TIME_SEC = 0.05f
@@ -328,49 +330,86 @@ class MyRenderer(
         val maxX = max(0.0f, halfWidth - ballRadius)
         val maxY = max(0.0f, halfHeight - ballRadius)
 
-        // Task 2 & 3: Ball stops at screen edges (no bounce) and triggers impact feedback on hit
+        // Task 6: Newton's 3rd law bounce with half the impact speed (energy absorption by edge)
+        val minBounceSpeed = MIN_BOUNCE_SPEED_RATIO * maxSpeed
         var impactSpeed = 0.0f
 
         if (ballX >= maxX) {
             ballX = maxX
-            if (!touchingRight && velocityX > 0.0f) {
-                impactSpeed = max(impactSpeed, abs(velocityX))
-                touchingRight = true
+            if (velocityX > 0.0f) {
+                val hitSpeed = velocityX
+                if (hitSpeed >= minBounceSpeed) {
+                    velocityX = -hitSpeed * BOUNCE_RESTITUTION
+                    impactSpeed = max(impactSpeed, hitSpeed)
+                    touchingRight = false
+                } else {
+                    if (!touchingRight && hitSpeed >= STOP_VELOCITY_THRESHOLD) {
+                        impactSpeed = max(impactSpeed, hitSpeed)
+                    }
+                    touchingRight = true
+                    velocityX = 0.0f
+                }
             }
-            if (velocityX > 0.0f) velocityX = 0.0f
         } else if (ballX < maxX - EDGE_RELEASE_MARGIN) {
             touchingRight = false
         }
 
         if (ballX <= -maxX) {
             ballX = -maxX
-            if (!touchingLeft && velocityX < 0.0f) {
-                impactSpeed = max(impactSpeed, abs(velocityX))
-                touchingLeft = true
+            if (velocityX < 0.0f) {
+                val hitSpeed = -velocityX
+                if (hitSpeed >= minBounceSpeed) {
+                    velocityX = hitSpeed * BOUNCE_RESTITUTION
+                    impactSpeed = max(impactSpeed, hitSpeed)
+                    touchingLeft = false
+                } else {
+                    if (!touchingLeft && hitSpeed >= STOP_VELOCITY_THRESHOLD) {
+                        impactSpeed = max(impactSpeed, hitSpeed)
+                    }
+                    touchingLeft = true
+                    velocityX = 0.0f
+                }
             }
-            if (velocityX < 0.0f) velocityX = 0.0f
         } else if (ballX > -maxX + EDGE_RELEASE_MARGIN) {
             touchingLeft = false
         }
 
         if (ballY >= maxY) {
             ballY = maxY
-            if (!touchingTop && velocityY > 0.0f) {
-                impactSpeed = max(impactSpeed, abs(velocityY))
-                touchingTop = true
+            if (velocityY > 0.0f) {
+                val hitSpeed = velocityY
+                if (hitSpeed >= minBounceSpeed) {
+                    velocityY = -hitSpeed * BOUNCE_RESTITUTION
+                    impactSpeed = max(impactSpeed, hitSpeed)
+                    touchingTop = false
+                } else {
+                    if (!touchingTop && hitSpeed >= STOP_VELOCITY_THRESHOLD) {
+                        impactSpeed = max(impactSpeed, hitSpeed)
+                    }
+                    touchingTop = true
+                    velocityY = 0.0f
+                }
             }
-            if (velocityY > 0.0f) velocityY = 0.0f
         } else if (ballY < maxY - EDGE_RELEASE_MARGIN) {
             touchingTop = false
         }
 
         if (ballY <= -maxY) {
             ballY = -maxY
-            if (!touchingBottom && velocityY < 0.0f) {
-                impactSpeed = max(impactSpeed, abs(velocityY))
-                touchingBottom = true
+            if (velocityY < 0.0f) {
+                val hitSpeed = -velocityY
+                if (hitSpeed >= minBounceSpeed) {
+                    velocityY = hitSpeed * BOUNCE_RESTITUTION
+                    impactSpeed = max(impactSpeed, hitSpeed)
+                    touchingBottom = false
+                } else {
+                    if (!touchingBottom && hitSpeed >= STOP_VELOCITY_THRESHOLD) {
+                        impactSpeed = max(impactSpeed, hitSpeed)
+                    }
+                    touchingBottom = true
+                    velocityY = 0.0f
+                }
             }
-            if (velocityY < 0.0f) velocityY = 0.0f
         } else if (ballY > -maxY + EDGE_RELEASE_MARGIN) {
             touchingBottom = false
         }
